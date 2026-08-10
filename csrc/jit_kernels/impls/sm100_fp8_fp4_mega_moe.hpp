@@ -23,6 +23,7 @@ public:
         int hidden, intermediate_hidden;
         int num_experts, num_topk;
         int num_ranks;
+        int num_producer_sms;
         float activation_clamp;
         bool fast_math;
         // Stream A0.1: enable FP4 (E2M1) activations from L1 epilogue.
@@ -37,6 +38,7 @@ public:
         // combine reduce dequantizes on the fly. Halves NVLink bytes/token
         // on the second a2a (kHidden + kHidden/128 vs kHidden*2).
         bool use_fp8_combine;
+        bool weight_fp8;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -79,8 +81,11 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}, {}, {},
-        {}, {},
+        {}, {}, {},
+        {},
+        {},
         {},
         {},
         {},
@@ -98,14 +103,17 @@ static void __instantiate_kernel() {{
     args.config.num_ring_tokens,
     args.config.num_sf_ring_tokens,
     args.config.num_stages,
+    args.config.num_combine_stages,
     args.config.num_bytes_per_pull,
     args.config.num_dispatch_threads, args.config.num_non_epilogue_threads, args.config.num_epilogue_threads,
-    args.launch_args.grid_dim.first, args.num_ranks,
+    args.launch_args.grid_dim.first, args.num_producer_sms, args.num_ranks,
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.use_fp4_acts ? "true" : "false",
     args.use_mxf4_kind ? "true" : "false",
-    args.use_fp8_combine ? "true" : "false");
+    args.use_fp8_combine ? "true" : "false",
+    args.weight_fp8 ? "true" : "false",
+    args.config.streaming_combine ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -144,21 +152,23 @@ static void sm100_fp8_fp4_mega_moe(
     const bool& fast_math,
     const bool& use_fp4_acts = false,
     const bool& use_mxf4_kind = false,
-    const bool& use_fp8_combine = false
+    const bool& use_fp8_combine = false,
+    const bool& weight_fp8 = false
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
     // Stream A0.5 sanity: kind::mxf4 only accepts FP4 inputs.
-    DG_HOST_ASSERT(not use_mxf4_kind or use_fp4_acts);
+    DG_HOST_ASSERT(not use_mxf4_kind or (use_fp4_acts and not weight_fp8));
+    DG_HOST_ASSERT(not weight_fp8 or not use_fp4_acts);
 
     // Heuristics
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4, use_fp4_acts, use_mxf4_kind);
+        MmaKind::MXFP8FP4, use_fp4_acts, use_mxf4_kind, weight_fp8);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -171,6 +181,7 @@ static void sm100_fp8_fp4_mega_moe(
     // unchanged — the underlying `l1_acts` / `l1_weights` storage is still
     // packed FP4 nibbles; only how TMA expands them into smem changes.
     const bool fp4_unpacked = not use_mxf4_kind;
+    const bool weights_fp4_unpacked = not weight_fp8 and not use_mxf4_kind;
     const int swizzle_acts = use_mxf4_kind ? config.swizzle_acts_mode / 2
                                            : config.swizzle_acts_mode;
     const int swizzle_weights = use_mxf4_kind ? config.swizzle_weights_mode / 2
@@ -204,7 +215,7 @@ static void sm100_fp8_fp4_mega_moe(
                                                         static_cast<int>(l1_weights.stride(-2)),
                                                         swizzle_weights, /*swizzle_base=*/0,
                                                         /*allow_tf32=*/false,
-                                                        /*fp4_unpacked_smem=*/fp4_unpacked);
+                                                        /*fp4_unpacked_smem=*/weights_fp4_unpacked);
     const auto tensor_map_l1_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
                                                            intermediate_hidden * 2, hidden,
                                                            config.block_n, kGranK,
@@ -282,7 +293,7 @@ static void sm100_fp8_fp4_mega_moe(
                                                         static_cast<int>(l2_weights.stride(-2)),
                                                         swizzle_weights, /*swizzle_base=*/0,
                                                         /*allow_tf32=*/false,
-                                                        /*fp4_unpacked_smem=*/fp4_unpacked);
+                                                        /*fp4_unpacked_smem=*/weights_fp4_unpacked);
     const auto tensor_map_l2_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.block_n, kGranK,
@@ -295,17 +306,42 @@ static void sm100_fp8_fp4_mega_moe(
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
     // Launch
-    const auto num_sms = device_runtime->get_num_sms();
+    const auto device_num_sms = device_runtime->get_num_sms();
+    const bool use_target_batch_tuning =
+        get_env<int>("DG_MEGA_AUTO_TUNE", 1) > 0 and weight_fp8 and
+        num_ranks == 64 and num_experts == 512 and num_experts_per_rank == 8 and
+        num_topk == 10 and hidden == 8192 and intermediate_hidden == 2048;
+    int target_num_sms = device_num_sms, target_producer_sms = device_num_sms;
+    if (use_target_batch_tuning) {
+        switch (num_tokens) {
+            case 1:   target_num_sms = 128; target_producer_sms = 1; break;
+            case 4:   target_num_sms = 128; target_producer_sms = 1; break;
+            case 8:   target_num_sms = 144; target_producer_sms = 4; break;
+            case 16:  target_num_sms = 152; target_producer_sms = 8; break;
+            case 24:
+            case 32:  target_num_sms = 152; target_producer_sms = 16; break;
+            case 64:
+            case 128: target_num_sms = 128; target_producer_sms = 16; break;
+            default:  break;
+        }
+    }
+    const auto num_sms = get_env<int>("DG_MEGA_NUM_SMS", target_num_sms);
+    DG_HOST_ASSERT(num_sms > 0 and num_sms <= device_num_sms and num_sms % 2 == 0);
+    const auto num_producer_sms = get_env<int>(
+        "DG_MEGA_PRODUCER_SMS", use_target_batch_tuning ? target_producer_sms : num_sms);
+    DG_HOST_ASSERT(num_producer_sms > 0 and num_producer_sms <= num_sms);
     const SM100FP8FP4MegaMoERuntime::Args args = {
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .hidden = hidden, .intermediate_hidden = intermediate_hidden,
         .num_experts = num_experts, .num_topk = num_topk,
         .num_ranks = num_ranks,
+        .num_producer_sms = num_producer_sms,
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
         .use_fp4_acts = use_fp4_acts,
         .use_mxf4_kind = use_mxf4_kind,
         .use_fp8_combine = use_fp8_combine,
+        .weight_fp8 = weight_fp8,
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
@@ -326,7 +362,8 @@ static void sm100_fp8_fp4_mega_moe(
     };
 
     const auto code = SM100FP8FP4MegaMoERuntime::generate(args);
-    const auto runtime = compiler->build("sm100_fp8_fp4_mega_moe", code);
+    const auto runtime = compiler->build(
+        weight_fp8 ? "sm100_fp8_fp8_mega_moe" : "sm100_fp8_fp4_mega_moe", code);
     SM100FP8FP4MegaMoERuntime::launch(runtime, args);
 }
 

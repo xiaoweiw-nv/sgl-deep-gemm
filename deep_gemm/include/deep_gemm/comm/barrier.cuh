@@ -8,8 +8,12 @@
 
 namespace deep_gemm::comm {
 
-// 300s timeout, at 2 GHz
-constexpr int64_t kNumTimeoutCycles = 300ll * 2000000000ll;
+#ifndef DG_DEVICE_TIMEOUT_SECS
+#define DG_DEVICE_TIMEOUT_SECS 300
+#endif
+
+// Default 300s timeout at 2 GHz; profiling may use a separate JIT cache key with a shorter timeout.
+constexpr int64_t kNumTimeoutCycles = static_cast<int64_t>(DG_DEVICE_TIMEOUT_SECS) * 2000000000ll;
 
 CUTLASS_DEVICE void cluster_sync_with_relaxed_arrive() {
     // Perform cluster_sync with `barrier.cluster.arrive.relaxed`

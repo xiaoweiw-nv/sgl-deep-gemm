@@ -55,6 +55,9 @@ public:
         flags = fmt::format("-std=c++{} --diag-suppress=39,161,174,177,186,940 "
                             "--ptxas-options=--register-usage-level=10",
                             get_env<int>("DG_JIT_CPP_STANDARD", 20));
+        const auto device_timeout_secs = get_env<int>("DG_DEVICE_TIMEOUT_SECS", 60);
+        DG_HOST_ASSERT(device_timeout_secs >= 60);
+        flags += fmt::format(" -DDG_DEVICE_TIMEOUT_SECS={}", device_timeout_secs);
         if (get_env("DG_JIT_DEBUG", 0) or get_env("DG_JIT_PTXAS_VERBOSE", 0) or get_env("DG_JIT_PTXAS_CHECK", 0))
             flags += " --ptxas-options=--verbose,--warn-on-local-memory-usage";
         if (get_env("DG_JIT_WITH_LINEINFO", 0))

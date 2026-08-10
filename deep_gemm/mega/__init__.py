@@ -1,3 +1,5 @@
+import os
+
 import torch
 import types
 import warnings
@@ -33,6 +35,9 @@ class SymmBuffer:
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
         self.num_ring_tokens = num_ring_tokens
+        self.mma_type = mma_type
+        if self.mma_type == 'fp8xfp8' and os.environ.get('DG_USE_FP4_ACTS', '0') != '0':
+            raise AssertionError('DG_USE_FP4_ACTS is not supported with fp8xfp8 MegaMoE')
 
         # Allocate a symmetric buffer
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
@@ -59,6 +64,20 @@ class SymmBuffer:
          self.l1_acts, self.l1_acts_sf,
          self.l2_acts, self.l2_acts_sf) = map(
             torch.from_dlpack, slice_input_buffers(self.buffer))
+
+        # TVM-FFI exports x/L1/L2 through DLPack as int8 byte views because
+        # float8 is not portable across all supported DLPack consumers. Restore
+        # the semantic dtype here so copy_ performs a byte-preserving FP8 copy
+        # instead of a numeric float8-to-int8 conversion.
+        if mma_type == 'bf16xbf16':
+            activation_dtype = torch.bfloat16
+        elif os.environ.get('DG_USE_FP4_ACTS', '0') != '0':
+            activation_dtype = torch.int8
+        else:
+            activation_dtype = torch.float8_e4m3fn
+        self.x = self.x.view(activation_dtype)
+        self.l1_acts = self.l1_acts.view(activation_dtype)
+        self.l2_acts = self.l2_acts.view(activation_dtype)
 
     def destroy(self):
         self.handle = None
@@ -139,6 +158,27 @@ def _transpose_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(sf).copy_(result)
 
 
+def _assert_megamoe_contract(
+    op_name: str,
+    expected_mma_type: str,
+    l1_weights: torch.Tensor,
+    l2_weights: torch.Tensor,
+    sym_buffer: SymmBuffer,
+):
+    assert sym_buffer.mma_type == expected_mma_type, (
+        f'{op_name} requires a {expected_mma_type} SymmBuffer, got {sym_buffer.mma_type}')
+    if expected_mma_type == 'fp8xfp8':
+        assert l1_weights.dtype == torch.float8_e4m3fn, (
+            f'{op_name} requires FP8 l1 weights, got {l1_weights.dtype}')
+        assert l2_weights.dtype == torch.float8_e4m3fn, (
+            f'{op_name} requires FP8 l2 weights, got {l2_weights.dtype}')
+    else:
+        assert l1_weights.dtype != torch.float8_e4m3fn, (
+            f'{op_name} requires FP4-packed l1 weights, got FP8')
+        assert l2_weights.dtype != torch.float8_e4m3fn, (
+            f'{op_name} requires FP4-packed l2 weights, got FP8')
+
+
 def transform_weights_for_mega_moe(
     l1_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     l2_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -172,7 +212,38 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True):
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
+    _assert_megamoe_contract('fp8_fp4_mega_moe', 'fp8xfp4',
+                             l1_weights_data, l2_weights_data, sym_buffer)
     _C.fp8_fp4_mega_moe(
+        y,
+        l1_weights_data, l1_weights_sf,
+        l2_weights_data, l2_weights_sf,
+        cumulative_local_expert_recv_stats,
+        sym_buffer.buffer,
+        sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank,
+        sym_buffer.num_experts, sym_buffer.num_topk,
+        recipe,
+        activation, activation_clamp,
+        fast_math,
+        sym_buffer.num_ring_tokens
+    )
+
+
+def fp8_fp8_mega_moe(y: torch.Tensor,
+                     l1_weights: Tuple[torch.Tensor, torch.Tensor],
+                     l2_weights: Tuple[torch.Tensor, torch.Tensor],
+                     sym_buffer: SymmBuffer,
+                     cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+                     recipe: Tuple[int, int, int] = (1, 1, 32),
+                     activation: str = 'swiglu',
+                     activation_clamp: Optional[float] = None,
+                     fast_math: bool = True):
+    (l1_weights_data, l1_weights_sf) = l1_weights
+    (l2_weights_data, l2_weights_sf) = l2_weights
+    _assert_megamoe_contract('fp8_fp8_mega_moe', 'fp8xfp8',
+                             l1_weights_data, l2_weights_data, sym_buffer)
+    _C.fp8_fp8_mega_moe(
         y,
         l1_weights_data, l1_weights_sf,
         l2_weights_data, l2_weights_sf,

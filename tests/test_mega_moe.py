@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import random
 import sys
@@ -33,6 +34,41 @@ def import_baseline():
     return deep_ep, tilelang_ops, do_bench, is_legacy_loaded
 
 
+def profile_cuda_graph(fn, label: str, warmup: int, replays: int):
+    assert warmup > 0 and replays > 0
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_outputs = fn()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Prime graph-exec state before the profiler capture range.
+    graph.replay()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    torch.cuda.profiler.start()
+    # NSys initialization only blocks the profiled rank. Re-align all ranks before
+    # entering kernels with cross-rank device barriers.
+    dist.barrier()
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_push(label)
+    for replay_idx in range(replays):
+        torch.cuda.nvtx.range_push(f'{label}/iter_{replay_idx:03d}')
+        graph.replay()
+        torch.cuda.nvtx.range_pop()
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_pop()
+    torch.cuda.profiler.stop()
+    dist.barrier()
+    return graph_outputs
+
+
 # TODO: skip the test for SM90
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
@@ -42,6 +78,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Settings
     is_bf16xbf16 = args.mma_type == 'bf16xbf16'
+    is_fp8xfp8 = args.mma_type == 'fp8xfp8'
+    assert is_bf16xbf16 or is_fp8xfp8 or args.mma_type == 'fp8xfp4'
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
     num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
         if args.num_tokens == 0 else args.num_tokens
@@ -57,6 +95,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         hidden, intermediate_hidden,
         mma_type=args.mma_type
     )
+    use_fp4_acts = not is_bf16xbf16 and os.environ.get('DG_USE_FP4_ACTS', '0') != '0'
+    expected_activation_dtype = (
+        torch.bfloat16 if is_bf16xbf16 else
+        torch.int8 if use_fp4_acts else torch.float8_e4m3fn)
+    assert buffer.x.dtype == expected_activation_dtype
+    assert buffer.l1_acts.dtype == expected_activation_dtype
+    assert buffer.l2_acts.dtype == expected_activation_dtype
 
     # Cast weights into FP4
     def _cast_weights_to_fp4(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -66,6 +111,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for i in range(num_groups):
             w[i], w_sf[i] = per_token_cast_to_fp4(bf16_weights[i], use_ue8m0=True, gran_k=32)
         w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
+        return w, w_sf
+
+    def _cast_weights_to_fp8(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        num_groups, n, k = bf16_weights.shape
+        w = torch.empty_like(bf16_weights, dtype=torch.float8_e4m3fn)
+        w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
+        for i in range(num_groups):
+            w[i], w_sf[i] = per_token_cast_to_fp8(bf16_weights[i], use_ue8m0=True, gran_k=32)
+        w_sf = deep_gemm.transform_sf_into_required_layout(
+            w_sf, n, k, (1, 1, 32), num_groups, False, False)
         return w, w_sf
 
     # Create inputs
@@ -93,8 +148,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # FP8 path: cast inputs to FP8/FP4 with per-32 UE8M0 SF
             assert hidden % 128 == 0 and intermediate_hidden % 128 == 0
             x = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
-            l1_weights = _cast_weights_to_fp4(l1_weights)
-            l2_weights = _cast_weights_to_fp4(l2_weights)
+            cast_weights = _cast_weights_to_fp8 if is_fp8xfp8 else _cast_weights_to_fp4
+            l1_weights = cast_weights(l1_weights)
+            l2_weights = cast_weights(l2_weights)
 
         transformed_l1_weights, transformed_l2_weights = (
             deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights))
@@ -117,7 +173,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math))
-        (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
+        mega_fn = (deep_gemm.bf16_mega_moe if is_bf16xbf16 else
+                   deep_gemm.fp8_fp8_mega_moe if is_fp8xfp8 else
+                   deep_gemm.fp8_fp4_mega_moe)
+        mega_fn(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
 
     dist_print('Config:', once_in_node=True)
@@ -146,13 +205,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     deep_ep, tilelang_ops, tilelang_bench, is_legacy_loaded = import_baseline()
     alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+    profile_timeout_secs = 600 if args.nsys_profile else 10
     ep_buffer = deep_ep.ElasticBuffer(
         group,
         num_max_tokens_per_rank=num_max_tokens_per_rank, hidden=hidden,
         num_topk=num_topk, use_fp8_dispatch=True,
         explicitly_destroy=True,
         allow_multiple_reduction=False,
-        num_gpu_timeout_secs=10, num_cpu_timeout_secs=30
+        num_gpu_timeout_secs=profile_timeout_secs,
+        num_cpu_timeout_secs=max(profile_timeout_secs, 30)
     ) if is_legacy_loaded else None
 
     # Baseline params differ by mma type
@@ -167,7 +228,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         else:
             dispatch_kwargs = {'do_cpu_sync': False, 'do_handle_copy': False,
                                'do_expand': True, 'use_tma_aligned_col_major_sf': True}
-            gemm_fn = deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous
+            gemm_fn = (deep_gemm.m_grouped_fp8_gemm_nt_contiguous if is_fp8xfp8 else
+                       deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous)
             gemm_kwargs = {'use_psum_layout': True, 'recipe': (1, 1, 32)}
             swiglu_kwargs = {'round_scale': True, 'ue8m0_scale': True, 'output_bf16': False}
             get_num_tokens = lambda recv_x: recv_x[0].size(0)
@@ -208,13 +270,59 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         dist_print('Running correctness tests:', once_in_node=True)
         for i in range(num_correctness_tests):
             create_inputs()
-            for fused_result, baseline_result in zip(run_fused(), run_baseline()):
-                assert torch.equal(fused_result, baseline_result)
+            for result_idx, (fused_result, baseline_result) in enumerate(
+                    zip(run_fused(), run_baseline())):
+                if not torch.equal(fused_result, baseline_result):
+                    if fused_result.is_floating_point():
+                        fused_fp32 = fused_result.float()
+                        baseline_fp32 = baseline_result.float()
+                        abs_diff = (fused_fp32 - baseline_fp32).abs()
+                        diagnostic = (
+                            f'mismatches={(fused_result != baseline_result).sum().item()}, '
+                            f'fused_nan={torch.isnan(fused_fp32).sum().item()}, '
+                            f'baseline_nan={torch.isnan(baseline_fp32).sum().item()}, '
+                            f'max_abs={torch.nan_to_num(abs_diff).max().item()}, '
+                            f'mean_abs={torch.nan_to_num(abs_diff).mean().item()}'
+                        )
+                    else:
+                        diagnostic = (
+                            f'mismatches={(fused_result != baseline_result).sum().item()}, '
+                            f'fused={fused_result.tolist()}, '
+                            f'baseline={baseline_result.tolist()}'
+                        )
+                    raise AssertionError(
+                        f'correctness result[{result_idx}] differs: {diagnostic}')
             if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
                 dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
         dist_print(once_in_node=True)
     else:
         create_inputs()
+
+    if args.nsys_profile:
+        if args.nsys_profile == 'split':
+            assert is_legacy_loaded, 'DeepEP V2 + DeepGEMM split is unavailable'
+        profile_fn = run_fused if args.nsys_profile == 'mega' else run_baseline
+        profile_label = ('MEGA_MOE_CUDAGRAPH_REPLAY' if args.nsys_profile == 'mega' else
+                         'DEEPEP_V2_DEEPGEMM_CUDAGRAPH_REPLAY')
+        dist_print(
+            f'NSys CUDA Graph profile: path={args.nsys_profile}, '
+            f'warmup={args.nsys_warmup}, replays={args.nsys_replays}',
+            once_in_node=True)
+        profile_cuda_graph(profile_fn, profile_label, args.nsys_warmup, args.nsys_replays)
+        dist_print('NSYS_PROFILE_JSON ' + json.dumps({
+            'path': args.nsys_profile,
+            'cuda_graph': True,
+            'nvtx_range': profile_label,
+            'warmup': args.nsys_warmup,
+            'replays': args.nsys_replays,
+            'rank': rank_idx,
+            'world_size': num_ranks,
+        }, sort_keys=True))
+        dist.barrier()
+        buffer.destroy()
+        ep_buffer.destroy() if is_legacy_loaded else None
+        dist.destroy_process_group()
+        return
 
     # Count local received tokens
     gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
@@ -235,7 +343,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # HBM bytes: weights + activations + output
     num_touched_experts = torch.unique(gathered_topk_idx[gathered_topk_idx >= 0]).numel()
-    act_elem_size, weight_elem_size = (2, 2) if is_bf16xbf16 else (1, 0.5)
+    act_elem_size, weight_elem_size = ((2, 2) if is_bf16xbf16 else
+                                      (1, 1) if is_fp8xfp8 else
+                                      (1, 0.5))
     num_hbm_bytes = (
         num_touched_experts * intermediate_hidden * 2 * hidden * weight_elem_size   # L1 weights
         + num_touched_experts * hidden * intermediate_hidden * weight_elem_size     # L2 weights
@@ -265,6 +375,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                f'{t_fused * 1e6:4.0f} us, '
                f'reduction: {t_reduction * 1e6:4.1f} us | '
                f'{safe_div(t_baseline, t_fused):.2f}x legacy')
+    dist_print('MEGA_COMPARE_JSON ' + json.dumps({
+        'rank': rank_idx,
+        'world_size': num_ranks,
+        'mma_type': args.mma_type,
+        'num_tokens': num_tokens,
+        'num_topk': num_topk,
+        'num_recv_tokens': num_recv_tokens,
+        'mega_us': t_fused * 1e6,
+        'deep_ep_v2_deep_gemm_us': t_baseline * 1e6,
+        'speedup': safe_div(t_baseline, t_fused),
+    }, sort_keys=True))
 
     # Exit
     dist.barrier()
@@ -291,11 +412,18 @@ if __name__ == '__main__':
     parser.add_argument('--num-topk', type=int, default=6, help='Number of expert selections')
     parser.add_argument('--masked-ratio', type=float, default=0.0, help='Mask some expert selections')
     parser.add_argument('--fast-math', type=int, default=1, help='Enable fast math (0 or 1, default: 1)')
-    parser.add_argument('--mma-type', type=str, default='fp8xfp4', help='MMA type: fp8xfp4 or bf16xbf16')
+    parser.add_argument('--mma-type', type=str, default='fp8xfp4',
+                        help='MMA type: fp8xfp4, fp8xfp8, or bf16xbf16')
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--dump-profile-traces', type=str, default='', help='Dump profiling trace JSONs')
+    parser.add_argument('--nsys-profile', choices=('', 'mega', 'split'), default='',
+                        help='Capture stable CUDA Graph replays for NSys')
+    parser.add_argument('--nsys-warmup', type=int, default=3,
+                        help='Eager warmup iterations before CUDA Graph capture')
+    parser.add_argument('--nsys-replays', type=int, default=5,
+                        help='CUDA Graph replay iterations inside the profiler range')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank (e.g. for NCU prof)')
     args = parser.parse_args()
 

@@ -175,10 +175,16 @@ elif [ "${ARCH_MAJOR}" -eq 12 ]; then
   done
 elif [ "${ARCH_MAJOR}" -ge 10 ]; then
   if [ -f "${TESTS_DIR}/test_mega_moe.py" ]; then
-    if (cd "${TESTS_DIR}" && "${PYTHON}" -c "import deep_ep; assert hasattr(deep_ep, 'ElasticBuffer')") >/dev/null 2>&1; then
-      run_test test_mega_moe.py --num-processes "${NPROC}"
-    else
+    TILELANG_OPS="${DEEPGEMM_SRC}/third-party/tilelang_ops/__init__.py"
+    if ! (cd "${TESTS_DIR}" && "${PYTHON}" -c "import deep_ep; assert hasattr(deep_ep, 'ElasticBuffer')") >/dev/null 2>&1; then
       skip_test test_mega_moe.py "deep_ep with ElasticBuffer not installed"
+    elif ! (cd "${TESTS_DIR}" && "${PYTHON}" -c "from tilelang.profiler.bench import do_bench") >/dev/null 2>&1; then
+      skip_test test_mega_moe.py "tilelang profiler bench not installed"
+    elif [ ! -f "${TILELANG_OPS}" ]; then
+      skip_test test_mega_moe.py "third-party/tilelang_ops source not present"
+    else
+      run_test test_mega_moe.py --num-processes "${NPROC}" --mma-type fp8xfp4 --num-correctness-tests 1
+      run_test test_mega_moe.py --num-processes "${NPROC}" --mma-type fp8xfp8 --num-correctness-tests 1
     fi
   fi
   L1_NPROC="${NPROC}"

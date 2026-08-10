@@ -22,7 +22,7 @@ def import_baseline():
         from tilelang.profiler.bench import do_bench
         spec = importlib.util.spec_from_file_location(
             'tilelang_ops',
-            os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'third-party', 'tilelang_ops', '__init__.py'))
+            os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'third-party', 'tilelang_ops', '__init__.py'))
         tilelang_ops = importlib.util.module_from_spec(spec)
         sys.modules['tilelang_ops'] = tilelang_ops
         spec.loader.exec_module(tilelang_ops)
@@ -42,6 +42,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Settings
     is_bf16xbf16 = args.mma_type == 'bf16xbf16'
+    is_fp8xfp8 = args.mma_type == 'fp8xfp8'
+    assert is_bf16xbf16 or is_fp8xfp8 or args.mma_type == 'fp8xfp4'
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
     num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
         if args.num_tokens == 0 else args.num_tokens
@@ -49,6 +51,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
     assert num_tokens <= num_max_tokens_per_rank
+    use_fp4_acts = not is_bf16xbf16 and os.environ.get('DG_USE_FP4_ACTS', '0') != '0'
+    if use_fp4_acts and is_fp8xfp8:
+        raise AssertionError('DG_USE_FP4_ACTS is only supported with fp8xfp4 MegaMoE')
 
     # Allocate symmetric memory
     buffer = deep_gemm.get_symm_buffer_for_mega_moe(
@@ -57,6 +62,12 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         hidden, intermediate_hidden,
         mma_type=args.mma_type
     )
+    expected_activation_dtype = (
+        torch.bfloat16 if is_bf16xbf16 else
+        torch.int8 if use_fp4_acts else torch.float8_e4m3fn)
+    assert buffer.x.dtype == expected_activation_dtype
+    assert buffer.l1_acts.dtype == expected_activation_dtype
+    assert buffer.l2_acts.dtype == expected_activation_dtype
 
     # Cast weights into FP4
     def _cast_weights_to_fp4(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -66,6 +77,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for i in range(num_groups):
             w[i], w_sf[i] = per_token_cast_to_fp4(bf16_weights[i], use_ue8m0=True, gran_k=32)
         w_sf = deep_gemm.transform_sf_into_required_layout(w_sf, n, k, (1, 32), num_groups)
+        return w, w_sf
+
+    def _cast_weights_to_fp8(bf16_weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        num_groups, n, k = bf16_weights.shape
+        w = torch.empty_like(bf16_weights, dtype=torch.float8_e4m3fn)
+        w_sf = torch.empty((num_groups, n, k // 32), device='cuda', dtype=torch.float)
+        for i in range(num_groups):
+            w[i], w_sf[i] = per_token_cast_to_fp8(bf16_weights[i], use_ue8m0=True, gran_k=32)
+        w_sf = deep_gemm.transform_sf_into_required_layout(
+            w_sf, n, k, (1, 1, 32), num_groups, False, False)
         return w, w_sf
 
     # Create inputs
@@ -96,13 +117,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # Stream A0.0b: when the flag is on, the symm buffer's `x` slot is sized
             # for packed E2M1 (`hidden/2` bytes/token), so we must quantize at the
             # source to match.
-            if os.environ.get('DG_USE_FP4_ACTS', '0') != '0':
+            if use_fp4_acts:
                 x = per_token_cast_to_fp4(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
             else:
                 x = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
 
-            l1_weights = _cast_weights_to_fp4(l1_weights)
-            l2_weights = _cast_weights_to_fp4(l2_weights)
+            cast_weights = _cast_weights_to_fp8 if is_fp8xfp8 else _cast_weights_to_fp4
+            l1_weights = cast_weights(l1_weights)
+            l2_weights = cast_weights(l2_weights)
 
         transformed_l1_weights, transformed_l2_weights = (
             deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights))
@@ -125,7 +147,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation_clamp=args.activation_clamp,
             fast_math=bool(args.fast_math))
-        (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
+        mega_fn = (deep_gemm.bf16_mega_moe if is_bf16xbf16 else
+                   deep_gemm.fp8_fp8_mega_moe if is_fp8xfp8 else
+                   deep_gemm.fp8_fp4_mega_moe)
+        mega_fn(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
 
     dist_print('Config:', once_in_node=True)
@@ -175,7 +200,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         else:
             dispatch_kwargs = {'do_cpu_sync': False, 'do_handle_copy': False,
                                'do_expand': True, 'use_tma_aligned_col_major_sf': True}
-            gemm_fn = deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous
+            gemm_fn = (deep_gemm.m_grouped_fp8_gemm_nt_contiguous if is_fp8xfp8 else
+                       deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous)
             gemm_kwargs = {'use_psum_layout': True, 'recipe': (1, 1, 32)}
             swiglu_kwargs = {'round_scale': True, 'ue8m0_scale': True, 'output_bf16': False}
             get_num_tokens = lambda recv_x: recv_x[0].size(0)
@@ -210,14 +236,37 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             return ep_buffer.combine(l2_y, handle=handle)[0], cumulative_local_expert_recv_stats_baseline
 
     # Check correctness (must be bitwise identical)
+    explicit_correctness_tests = args.num_correctness_tests is not None
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
+    if explicit_correctness_tests and num_correctness_tests > 0 and not is_legacy_loaded:
+        raise RuntimeError('Requested MegaMoE correctness tests require deep_ep, tilelang, and third-party/tilelang_ops')
     # noinspection PyBroadException
     if is_legacy_loaded and num_correctness_tests > 0:
         dist_print('Running correctness tests:', once_in_node=True)
         for i in range(num_correctness_tests):
             create_inputs()
-            for fused_result, baseline_result in zip(run_fused(), run_baseline()):
-                assert torch.equal(fused_result, baseline_result)
+            for result_idx, (fused_result, baseline_result) in enumerate(
+                    zip(run_fused(), run_baseline())):
+                if not torch.equal(fused_result, baseline_result):
+                    if fused_result.is_floating_point():
+                        fused_fp32 = fused_result.float()
+                        baseline_fp32 = baseline_result.float()
+                        abs_diff = (fused_fp32 - baseline_fp32).abs()
+                        diagnostic = (
+                            f'mismatches={(fused_result != baseline_result).sum().item()}, '
+                            f'fused_nan={torch.isnan(fused_fp32).sum().item()}, '
+                            f'baseline_nan={torch.isnan(baseline_fp32).sum().item()}, '
+                            f'max_abs={torch.nan_to_num(abs_diff).max().item()}, '
+                            f'mean_abs={torch.nan_to_num(abs_diff).mean().item()}'
+                        )
+                    else:
+                        diagnostic = (
+                            f'mismatches={(fused_result != baseline_result).sum().item()}, '
+                            f'fused={fused_result.tolist()}, '
+                            f'baseline={baseline_result.tolist()}'
+                        )
+                    raise AssertionError(
+                        f'correctness result[{result_idx}] differs: {diagnostic}')
             if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
                 dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
         dist_print(once_in_node=True)
@@ -243,7 +292,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # HBM bytes: weights + activations + output
     num_touched_experts = torch.unique(gathered_topk_idx[gathered_topk_idx >= 0]).numel()
-    act_elem_size, weight_elem_size = (2, 2) if is_bf16xbf16 else (1, 0.5)
+    act_elem_size = 2 if is_bf16xbf16 else 0.5 if use_fp4_acts else 1
+    weight_elem_size = 2 if is_bf16xbf16 else 1 if is_fp8xfp8 else 0.5
     num_hbm_bytes = (
         num_touched_experts * intermediate_hidden * 2 * hidden * weight_elem_size   # L1 weights
         + num_touched_experts * hidden * intermediate_hidden * weight_elem_size     # L2 weights
@@ -299,7 +349,9 @@ if __name__ == '__main__':
     parser.add_argument('--num-topk', type=int, default=6, help='Number of expert selections')
     parser.add_argument('--masked-ratio', type=float, default=0.0, help='Mask some expert selections')
     parser.add_argument('--fast-math', type=int, default=1, help='Enable fast math (0 or 1, default: 1)')
-    parser.add_argument('--mma-type', type=str, default='fp8xfp4', help='MMA type: fp8xfp4 or bf16xbf16')
+    parser.add_argument('--mma-type', type=str, default='fp8xfp4',
+                        choices=('fp8xfp4', 'fp8xfp8', 'bf16xbf16'),
+                        help='MMA type: fp8xfp4, fp8xfp8, or bf16xbf16')
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')

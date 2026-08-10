@@ -146,6 +146,11 @@ shutil.rmtree(build_subdir, ignore_errors=True)
 print(f"Built {target}")
 PY
 
+if [[ "${DG_BUILD_INPLACE:-0}" == "1" ]]; then
+    echo "--- In-place package ready at ${PKG_DIR} ---"
+    exit 0
+fi
+
 echo "--- Installing build frontend ---"
 "$PYTHON_EXE" -m pip install --quiet --upgrade build
 

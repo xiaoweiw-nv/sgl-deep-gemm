@@ -49,6 +49,7 @@ get_symm_buffer_size_for_mega_moe(
 
     // Parse MMA type
     const auto mma_kind = parse_mma_kind(mma_type);
+    DG_HOST_ASSERT(mma_type != "fp8xfp8" or get_env<int>("DG_USE_FP4_ACTS") == 0);
     const auto num_mma_elem_bytes = get_num_mma_elem_bytes(mma_kind);
     const auto with_sf = is_mma_with_sf(mma_kind);
 
@@ -231,6 +232,9 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(get_major_type_ab(l1_weights) == cute::UMMA::Major::K);
     DG_HOST_ASSERT(get_major_type_ab(l2_weights) == cute::UMMA::Major::K);
     const auto arch_major = device_runtime->get_arch_major();
+    const bool weight_fp8 = l1_weights.scalar_type() == torch::kFloat8_e4m3fn;
+    DG_HOST_ASSERT(weight_fp8 == (l2_weights.scalar_type() == torch::kFloat8_e4m3fn));
+    DG_HOST_ASSERT(not weight_fp8 or get_env<int>("DG_USE_FP4_ACTS") == 0);
     const auto [num_experts_per_rank, intermediate_hidden_2, hidden] =
         check_grouped_ab_fp8_fp4(l1_weights, cute::UMMA::Major::K, arch_major);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] =
@@ -262,7 +266,7 @@ static void fp8_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
-        "fp8xfp4", activation, num_ring_tokens);
+        weight_fp8 ? "fp8xfp8" : "fp8xfp4", activation, num_ring_tokens);
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
     DG_HOST_ASSERT(num_experts == num_experts_);
 
@@ -303,7 +307,8 @@ static void fp8_fp4_mega_moe(
                                num_tokens, num_topk,
                                hidden, intermediate_hidden,
                                activation_clamp, fast_math,
-                               use_fp4_acts, use_mxf4_kind, use_fp8_combine);
+                               use_fp4_acts, use_mxf4_kind, use_fp8_combine,
+                               weight_fp8);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -401,6 +406,7 @@ static void register_apis(pybind11::module_& m) {
     m.def("get_ring_limit_for_mega_moe", &get_ring_limit_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
+    m.def("fp8_fp8_mega_moe", &fp8_fp4_mega_moe);
     m.def("bf16_mega_moe", &bf16_mega_moe);
     m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch,
           pybind11::arg("x"),

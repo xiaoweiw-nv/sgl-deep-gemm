@@ -29,10 +29,11 @@ template <
     uint32_t kNumRingTokens,
     uint32_t kNumSFRingTokens,
     uint32_t kNumStages,
+    uint32_t kNumCombineStages,
     uint32_t kNumBytesPerPull,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
-    uint32_t kNumSMs, uint32_t kNumRanks,
+    uint32_t kNumSMs, uint32_t kNumProducerSMs, uint32_t kNumRanks,
     float kActivationClamp,
     bool kFastMath,
     // ====== Stream A0.1 — DG_USE_FP4_ACTS ======
@@ -66,6 +67,8 @@ template <
     // mainloops); this flag only changes the combine slot's layout +
     // L2 epilogue write-back + combine-reduce read.
     bool kUseFp8Combine = false,
+    bool kWeightIsFP8,
+    bool kStreamingCombine,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -102,6 +105,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    DG_STATIC_ASSERT(kNumProducerSMs > 0 and kNumProducerSMs <= kNumSMs, "Invalid producer SM count");
+    DG_STATIC_ASSERT(kNumCombineStages >= 2 and kNumCombineStages <= 4, "Invalid combine stage count");
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -243,9 +248,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // Data types
-    // NOTES: activations are FP8 (e4m3), weights are FP4 (e2m1)
+    // Activations are FP8 E4M3. Weights are either FP8 E4M3 or packed
+    // FP4 E2M1 unpacked by TMA into one-byte shared-memory elements.
     using a_dtype_t = cutlass::float_e4m3_t;
-    using b_dtype_t = cutlass::detail::float_e2m1_unpacksmem_t;
+    using b_dtype_t = cute::conditional_t<
+        kWeightIsFP8,
+        cutlass::float_e4m3_t,
+        cutlass::detail::float_e2m1_unpacksmem_t>;
     // Stream A0.2: when `kUseFp4Acts` is on, the L2 phase reads acts as
     // E2M1 instead of E4M3. Both share the same byte footprint in smem
     // (FP8 = 1 B, FP4 unpacksmem = 1 B with `_ALIGN16B` padding), so the
@@ -311,10 +320,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // depends on the flag, so the existing offset arithmetic (`row *
     // L1_OUT_BLOCK_N_BYTES`) still works for both paths.
     constexpr uint32_t L1_OUT_ROW_BYTES = kUseFp4Acts ? (L1_OUT_BLOCK_N / 2) : L1_OUT_BLOCK_N;
-    constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
-        math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
-    constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
-        math::constexpr_align(pull_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
     // Stream A0.5: under `kUseMxf4Kind`, dense FP4 smem (2 nibbles/byte)
     // halves the per-stage byte footprint vs the with-padding layout.
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = kUseMxf4Kind
@@ -323,22 +328,60 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t SMEM_B_SIZE_PER_STAGE = kUseMxf4Kind
         ? (LOAD_BLOCK_N * BLOCK_K / 2)
         : (LOAD_BLOCK_N * BLOCK_K * static_cast<uint32_t>(sizeof(b_dtype_t)));
-    constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = SF_BLOCK_M * (BLOCK_K / 128) * sizeof(uint32_t);
-    constexpr uint32_t SMEM_SFB_SIZE_PER_STAGE = SF_BLOCK_N * (BLOCK_K / 128) * sizeof(uint32_t);
-    // L1 CD smem: FP8 path = STORE_BLOCK_M * L1_OUT_BLOCK_N bytes/stage,
-    // FP4 path = STORE_BLOCK_M * L1_OUT_BLOCK_N / 2 bytes/stage.
-    constexpr uint32_t SMEM_CD_L1_SIZE =
-        kNumEpilogueWarpgroups * STORE_BLOCK_M * L1_OUT_ROW_BYTES * kNumTMAStoreStages;
-    constexpr uint32_t SMEM_CD_L2_SIZE =
-        kNumEpilogueWarpgroups * STORE_BLOCK_M * BLOCK_N * sizeof(nv_bfloat16);
-    constexpr uint32_t SMEM_CD_SIZE = SMEM_CD_L1_SIZE > SMEM_CD_L2_SIZE ? SMEM_CD_L1_SIZE : SMEM_CD_L2_SIZE;
-    constexpr uint32_t SMEM_CD_L1_SIZE_PER_STAGE = SMEM_CD_L1_SIZE / kNumTMAStoreStages;
-    constexpr uint32_t SMEM_BEFORE_BARRIER_SIZE =
-        SMEM_EXPERT_COUNT_SIZE + SMEM_SEND_BUFFER_SIZE + SMEM_CD_SIZE + kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE);
-    DG_STATIC_ASSERT(SMEM_CD_SIZE % kSharedMemoryAlignment == 0 and
-                     SMEM_A_SIZE_PER_STAGE % kSharedMemoryAlignment == 0 and
-                     SMEM_B_SIZE_PER_STAGE % kSharedMemoryAlignment == 0,
-                     "Shared memory of CD/A/B must be aligned to 1024 bytes");
+    constexpr uint32_t SMEM_SFA_ELEMS_PER_STAGE = SF_BLOCK_M * (BLOCK_K / 128);
+    constexpr uint32_t SMEM_SFB_ELEMS_PER_STAGE = SF_BLOCK_N * (BLOCK_K / 128);
+    constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = SMEM_SFA_ELEMS_PER_STAGE * sizeof(uint32_t);
+    constexpr uint32_t SMEM_SFB_SIZE_PER_STAGE = SMEM_SFB_ELEMS_PER_STAGE * sizeof(uint32_t);
+    constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
+
+    struct SharedStorage {
+        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
+        alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPullForActs];
+        union {
+            alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_ROW_BYTES];
+            alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
+        } smem_d;
+        alignas(kSharedMemoryAlignment) uint8_t smem_a[kNumStages][SMEM_A_SIZE_PER_STAGE];
+        alignas(kSharedMemoryAlignment) uint8_t smem_b[kNumStages][SMEM_B_SIZE_PER_STAGE];
+        uint32_t smem_sfa[kNumStages][SMEM_SFA_ELEMS_PER_STAGE];
+        uint32_t smem_sfb[kNumStages][SMEM_SFB_ELEMS_PER_STAGE];
+        float2 amax_reduction[kNumEpilogueWarps][AMAX_REDUCTION_WARP_BUFFER_SIZE];
+        Barrier dispatch_barriers[kNumDispatchWarps];
+        Barrier full_barriers[kNumStages];
+        Barrier empty_barriers[kNumStages];
+        Barrier tmem_full_barriers[kNumEpilogueStages];
+        Barrier tmem_empty_barriers[kNumEpilogueStages];
+        Barrier combine_barriers[kNumEpilogueWarps * kNumCombineStages];
+        uint32_t tmem_ptr_in_smem;
+    };
+    constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
+    SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
+
+    // Dispatch and GEMM shared-memory views
+    auto smem_expert_count = shared_storage.expert_token_count;
+    const auto smem_send_buffers = layout::Buffer(
+        pull_layout, kNumDispatchWarps, 1,
+        static_cast<void*>(shared_storage.dispatch_send_buffer));
+    auto smem_cd = utils::PatternVisitor([&](const uint32_t& i) {
+        return static_cast<void*>(shared_storage.smem_d.l1[i / kNumTMAStoreStages][i % kNumTMAStoreStages]);
+    });
+    auto smem_cd_l2 = static_cast<void*>(shared_storage.smem_d.l2[0]);
+    auto smem_a = utils::PatternVisitor([&](const uint32_t& i) {
+        return reinterpret_cast<a_dtype_t*>(shared_storage.smem_a[i]);
+    });
+    auto smem_b = utils::PatternVisitor([&](const uint32_t& i) {
+        return reinterpret_cast<b_dtype_t*>(shared_storage.smem_b[i]);
+    });
+    auto smem_sfa = utils::PatternVisitor([&](const uint32_t& i) { return shared_storage.smem_sfa[i]; });
+    auto smem_sfb = utils::PatternVisitor([&](const uint32_t& i) { return shared_storage.smem_sfb[i]; });
+    auto smem_amax_reduction = &shared_storage.amax_reduction[0][0];
+    auto dispatch_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.dispatch_barriers[i]; });
+    auto full_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.full_barriers[i]; });
+    auto empty_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.empty_barriers[i]; });
+    auto tmem_full_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.tmem_full_barriers[i]; });
+    auto tmem_empty_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.tmem_empty_barriers[i]; });
+    auto combine_barriers = utils::PatternVisitor([&](const uint32_t& i) { return &shared_storage.combine_barriers[i]; });
+    auto tmem_ptr_in_smem = &shared_storage.tmem_ptr_in_smem;
 
     // Tensor memory size
     constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
@@ -348,53 +391,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kTmemStartColOfSFA = kNumAccumTmemCols;
     constexpr uint32_t kTmemStartColOfSFB = kNumAccumTmemCols + kNumSFATmemCols;
     DG_STATIC_ASSERT(32 <= kNumTmemCols and kNumTmemCols <= 512, "Invalid tensor memory columns");
-
-    // Assign shared memory for dispatch warps
-    const auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer);
-    const auto smem_send_buffers = layout::Buffer(
-        pull_layout, kNumDispatchWarps, 1,
-        math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE));
-
-    // GEMM shared memory: C/D, A, B
-    // NOTES: GEMM shared memory starts after the dispatch region, aligned to 1024 bytes
-    auto smem_gemm_base = math::advance_ptr(
-        smem_buffer, SMEM_EXPERT_COUNT_SIZE + SMEM_SEND_BUFFER_SIZE
-    );
-
-    // D/A/B shared memory
-    auto smem_cd = utils::PatternVisitor([=](const uint32_t& i) {
-        return math::advance_ptr<uint8_t>(smem_gemm_base, i * SMEM_CD_L1_SIZE_PER_STAGE);
-    });
-    auto smem_cd_l2 = smem_cd[0];
-    auto smem_a = utils::PatternVisitor([=](const uint32_t& i) {
-        return math::advance_ptr<a_dtype_t>(smem_gemm_base, SMEM_CD_SIZE + i * SMEM_A_SIZE_PER_STAGE);
-    });
-    auto smem_b = utils::PatternVisitor([=](const uint32_t& i) {
-        return math::advance_ptr<b_dtype_t>(smem_gemm_base, SMEM_CD_SIZE + kNumStages * SMEM_A_SIZE_PER_STAGE + i * SMEM_B_SIZE_PER_STAGE);
-    });
-
-    // SF shared memory: SFA and SFB per pipeline stage
-    auto sf_start_ptr = math::advance_ptr<uint8_t>(smem_gemm_base,
-        SMEM_CD_SIZE + kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE));
-    auto smem_sfa = utils::PatternVisitor([=](const uint32_t& i) {
-        return reinterpret_cast<uint32_t*>(sf_start_ptr + i * SMEM_SFA_SIZE_PER_STAGE);
-    });
-    auto smem_sfb = utils::PatternVisitor([=](const uint32_t& i) {
-        return reinterpret_cast<uint32_t*>(sf_start_ptr + kNumStages * SMEM_SFA_SIZE_PER_STAGE + i * SMEM_SFB_SIZE_PER_STAGE);
-    });
-
-    // Epilogue amax reduction shared memory
-    auto smem_amax_reduction = reinterpret_cast<float2*>(smem_sfb[kNumStages]);
-
-    // Barriers and tensor memory pointer
-    auto barrier_start_ptr = reinterpret_cast<Barrier*>(smem_amax_reduction + STORE_BLOCK_M * kNumEpilogueWarps / 2);
-    auto dispatch_barriers      = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (i); });
-    auto full_barriers          = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchWarps + i); });
-    auto empty_barriers         = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchWarps + kNumStages + i); });
-    auto tmem_full_barriers     = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchWarps + kNumStages * 2 + i); });
-    auto tmem_empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchWarps + kNumStages * 2 + kNumEpilogueStages + i); });
-    auto combine_barriers       = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchWarps + kNumStages * 2 + kNumEpilogueStages * 2 + i); });
-    auto tmem_ptr_in_smem       = reinterpret_cast<uint32_t*>(barrier_start_ptr + kNumDispatchWarps + kNumStages * 2 + kNumEpilogueStages * 2 + kNumEpilogueWarps * 2);
 
     // A cluster sync is essential for 2CTA tensor memory allocation
     comm::cluster_sync_with_relaxed_arrive();
@@ -427,8 +423,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 tmem_empty_barriers[i]->init(2 * kNumEpilogueThreads);
             }
             #pragma unroll
-            for (uint32_t i = 0; i < kNumEpilogueWarps * 2; ++ i)
-                combine_barriers[i]->init(1);
+            for (uint32_t i = 0; i < kNumEpilogueWarps * kNumCombineStages; ++ i)
+                shared_storage.combine_barriers[i].init(1);
         }
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 3) {
@@ -446,7 +442,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumExpertsPerWave,
-        kNumSMs, kNumRanks>(workspace);
+        kNumSMs, kNumRanks, kNumProducerSMs>(workspace);
 
     // MMA pipeline and TMA phases
     uint32_t stage_idx = 0, phase = 0;
@@ -496,7 +492,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
                  i < num_tokens;
-                 i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
+                 i += kNumProducerSMs * kNumDispatchWarps * kNumTokensPerWarp) {
                 // Allocate slots for each token-topk
                 int expert_idx = -1;
                 if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
@@ -510,28 +506,34 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         };
 
         // Count experts' tokens
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-           atomicAdd_block(smem_expert_count + expert_idx, 1);
-        });
+        if (sm_idx < kNumProducerSMs) {
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+               atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+            });
+        }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
         // Get SM offset (~6.5 us)
-        #pragma unroll
-        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
-            smem_expert_count[i] = static_cast<uint32_t>(
-                ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+        if (sm_idx < kNumProducerSMs) {
+            #pragma unroll
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
+                shared_storage.expert_token_count[i] = static_cast<uint32_t>(
+                    ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+            }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
         // Write source indices (~2 us with 512 tokens)
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-            const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
-        });
+        if (sm_idx < kNumProducerSMs) {
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+            });
+        }
 
         // Grid sync
         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
@@ -786,6 +788,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // NOTES: it is overlapped with combine reduction epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+        if constexpr (kStreamingCombine) {
+            // Consumers are already polling ready tokens. Keep the global completion barrier on
+            // dispatch warps so its latency overlaps the reduction, while protecting cleanup.
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+            );
+        }
+
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
         if (sm_idx == 0) {
             // SM 0: clear expert send count
@@ -836,6 +848,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
+            }
+        }
+
+        if constexpr (kStreamingCombine) {
+            // The consumer has finished using these counters; prepare them for the next launch.
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+            if (sm_idx == 0) {
+                for (uint32_t i = thread_idx; i < num_tokens; i += kNumDispatchThreads)
+                    *workspace.get_combine_recv_count_ptr(i) = 0;
             }
         }
 
@@ -1012,9 +1033,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // alias for source-bytes-summed). Under mxf4 dense FP4,
                         // SMEM_B_SIZE_PER_STAGE halves to `LOAD_BLOCK_N * BLOCK_K / 2`,
                         // so we need `* 2` to get the same source-bytes-summed value.
-                        const uint32_t expect_b_bytes = kUseMxf4Kind
-                            ? SMEM_B_SIZE_PER_STAGE * 2
-                            : SMEM_B_SIZE_PER_STAGE;
+                        const uint32_t expect_b_bytes =
+                            (kUseMxf4Kind or kWeightIsFP8) ?
+                            SMEM_B_SIZE_PER_STAGE * 2 : SMEM_B_SIZE_PER_STAGE;
                         full_barriers[stage_idx]->arrive_and_expect_tx(expect_b_bytes + SMEM_SFB_SIZE_PER_STAGE * 2);
                     } else {
                         full_barriers[stage_idx]->arrive(0u);
@@ -1567,7 +1588,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 __syncwarp();
             } else {
                 // Increment L2 empty count for this physical slot (one per N block)
-                if constexpr (not kRingCoversFullPool) {
+                if constexpr (not kRingCoversFullPool and not kStreamingCombine) {
                     if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                         ptx::red_add(
                             workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
@@ -1603,8 +1624,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         // Wait shared memory release from previous NVLink store
                         // NOTES: skip for the first store block since the prior full barrier already ensures completion
-                        if (i == 0 and s > 0)
+                        if (i == 0 and s > 0) {
                             ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                        }
 
                         // Signal tensor memory consumed
                         if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == STORE_BLOCK_M / ATOM_M - 1) {
@@ -1643,7 +1665,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
                         const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                        const uint32_t m_idx_in_block =
+                            epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
 
                         // Skip padding rows beyond the actual token count for this expert
                         if (m_idx_in_block >= valid_m)
@@ -1747,6 +1770,31 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // Ensure the next epilogue safe to use shared memory
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+
+                if constexpr (kStreamingCombine) {
+                    // Publish this M-block only after every L2 N-block has made its remote stores visible.
+                    if (epilogue_warp_idx == 0) {
+                        uint32_t old_output_count = 0;
+                        if (cute::elect_one_sync())
+                            old_output_count = ptx::atomic_add_acq_rel(
+                                workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
+                        old_output_count = ptx::exchange(old_output_count, 0);
+                        const uint32_t output_generation = pool_block_idx / kNumRingBlocks + 1;
+                        const uint32_t expected_output_count =
+                            (L2_SHAPE_N / BLOCK_N) * output_generation;
+                        if (old_output_count + 1 == expected_output_count) {
+                            for (uint32_t i = lane_idx; i < valid_m; i += 32) {
+                                const auto src_metadata =
+                                    *workspace.get_token_src_metadata_ptr(pool_m_idx + i);
+                                auto* recv_count_ptr = sym_buffer.map(
+                                    workspace.get_combine_recv_count_ptr(src_metadata.token_idx),
+                                    src_metadata.rank_idx);
+                                ptx::red_add_rel_sys(reinterpret_cast<int*>(recv_count_ptr), 1);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                }
             }
         });
 
@@ -1755,15 +1803,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if (epilogue_warp_idx == 0)
             Allocator().free(0, kNumTmemCols);
 
-        // NVLink barrier (grid sync + cross-rank signal + grid sync): ~4 us
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
-                             kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
-            workspace, sym_buffer, sm_idx, epilogue_thread_idx,
-            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
-        );
+        if constexpr (kStreamingCombine) {
+            // Release dispatch cleanup locally, then consume tokens while it performs the global barrier.
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        } else {
+            // NVLink barrier (grid sync + cross-rank signal + grid sync): ~4 us
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
+                                 kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
+                workspace, sym_buffer, sm_idx, epilogue_thread_idx,
+                [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+            );
 
-        // Barrier with dispatch warps, so that they can do clean workspace
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+            // Barrier with dispatch warps, so that they can do clean workspace
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        }
 
         // Combine: reduce top-k results and write back
         // NOTES: reuse shared memory from start up to the barriers
@@ -1771,45 +1824,54 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
         constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
 
-        // 3 slots of chunk is needed: 2 load stages and 1 store
-        constexpr uint32_t kNumChunkSlots = 3;
+        // Load stages plus one store slot
+        constexpr uint32_t kNumChunkSlots = kNumCombineStages + 1;
         constexpr uint32_t kNumMaxRegistersForBuffer = 128;
 
-        // NOTES: either 1 or 2 chunks for simplicity
-        // NOTES: Restrict on both smem and register
-        constexpr uint32_t kNumChunks =
-            kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= SMEM_BEFORE_BARRIER_SIZE and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
+        // Pick the smallest power-of-two chunk count that fits both smem and registers.
+        constexpr uint32_t kNumChunks = []() constexpr {
+            uint32_t chunks = 1;
+            while ((kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes / chunks > kNumReusableSmemBytes or
+                    kHidden / chunks > 32 * kNumMaxRegistersForBuffer) and chunks < 8)
+                chunks *= 2;
+            return chunks;
+        }();
         constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
         constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / 32;
         DG_STATIC_ASSERT(kHidden % kNumChunks == 0, "Hidden must be divisible by number of chunks");
-        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes / kNumChunks <= SMEM_BEFORE_BARRIER_SIZE, "Hidden is too large");
+        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes / kNumChunks <= kNumReusableSmemBytes, "Hidden is too large");
         DG_STATIC_ASSERT(kNumChunkBytes % 16 == 0, "Combine chunk must be TMA-aligned (16 bytes)");
         DG_STATIC_ASSERT(kNumChunkBytes % sizeof(uint4) == 0, "Combine chunk must be divisible by 16 bytes");
         DG_STATIC_ASSERT(kNumChunkUint4 % 32 == 0, "Combine chunk must be a multiple of 32 16-byte elements (one per lane)");
         DG_STATIC_ASSERT(kNumTopk <= 32, "Top-k must fit in a single warp");
 
-        // Verify combined shared memory budget at runtime
-        DG_DEVICE_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes <= static_cast<uint32_t>(
-            reinterpret_cast<uint8_t*>(barrier_start_ptr) - smem_buffer));
+        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes <= kNumReusableSmemBytes,
+                         "Combine buffers overlap barriers");
 
-        // Per-warp buffer: 2 stage load buffers + 1 store buffer
+        // Per-warp load-stage buffers plus one store buffer
         const auto combine_load_buffer = utils::PatternVisitor([&](const uint32_t& i) {
             return math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + i * kNumEpilogueWarps) * kNumChunkBytes);
         });
-        const auto combine_store_buffer  = math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + kNumEpilogueWarps * 2) * kNumChunkBytes);
+        const auto combine_store_buffer = math::advance_ptr<uint4>(
+            smem_buffer, (epilogue_warp_idx + kNumEpilogueWarps * kNumCombineStages) * kNumChunkBytes);
 
         // Per-warp barriers
         auto combine_load_barriers = utils::PatternVisitor([&](const uint32_t& i) {
-            return combine_barriers[i + epilogue_warp_idx * 2];
+            return &shared_storage.combine_barriers[i + epilogue_warp_idx * kNumCombineStages];
         });
 
-        // Iterate over all tokens
-        uint32_t combine_phase = 0;
+        // Iterate over token chunks so the two hidden8192 chunks can use different warps/SMs.
+        uint32_t combine_phases[kNumCombineStages] = {};
         uint32_t load_stage_idx = 0;
-        for (uint32_t token_idx = sm_idx * kNumEpilogueWarps + epilogue_warp_idx;
-             token_idx < num_tokens;
-             token_idx += kNumSMs * kNumEpilogueWarps) {
+        // Persistent scheduling gives low block indices the partial-wave remainder. Streaming
+        // consumers run on the high indices so reduction overlaps those final compute blocks.
+        const uint32_t consumer_sm_idx = kStreamingCombine ? kNumSMs - 1 - sm_idx : sm_idx;
+        for (uint32_t work_idx = consumer_sm_idx * kNumEpilogueWarps + epilogue_warp_idx;
+             work_idx < num_tokens * kNumChunks;
+             work_idx += kNumSMs * kNumEpilogueWarps) {
+            const uint32_t token_idx = work_idx / kNumChunks;
+            const uint32_t chunk = work_idx % kNumChunks;
             // Read top-k slot indices: each lane reads one slot, then broadcast via exchange
             DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
             const int stored_topk_slot_idx = lane_idx < kNumTopk ?
@@ -1832,13 +1894,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             //   sf_idx = (chunk * kNumLoadElemsPerChunk + elem_in_chunk) / 128
             constexpr uint32_t kNumLoadElemsPerChunk = kHidden / kNumChunks;
 
-            // Iterate all chunks
-            for (uint32_t chunk = 0; chunk < kNumChunks; ++ chunk) {
-                const uint32_t chunk_byte_offset = chunk * kNumLoadBytesPerChunk;
+            if constexpr (kStreamingCombine) {
+                const uint32_t num_expected_contributions = __popc(total_mask);
+                while (ptx::ld_acq_sys(workspace.get_combine_recv_count_ptr(token_idx)) !=
+                       num_expected_contributions);
+            }
 
-                // Per-slot SF base pointer cache (FP8 path only; BF16 path leaves these unused).
-                // We re-read on each slot iteration via __ldg below — values are in L1.
-                const uint8_t* current_sf_ptr = nullptr;
+            const uint32_t chunk_byte_offset = chunk * kNumLoadBytesPerChunk;
 
                 // Move mask and load
                 uint32_t mask = total_mask;
@@ -1863,26 +1925,31 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     return -1;
                 };
 
-                // Load the first selection
-                int active_slot = move_mask_and_load(load_stage_idx);
+                // Fill the load pipeline before reducing the oldest stage
+                int active_slots[kNumCombineStages] = {};
+                uint32_t num_inflight = 0;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumCombineStages; ++ i) {
+                    const uint32_t stage_to_fill = (load_stage_idx + i) % kNumCombineStages;
+                    const int slot = move_mask_and_load(stage_to_fill);
+                    active_slots[stage_to_fill] = slot;
+                    num_inflight += slot >= 0;
+                }
 
                 // Accumulate all top-k contributions for this chunk in float registers
                 float2 reduced[kNumUint4PerLane * kNumElemsPerUint4] = {};
-                while (active_slot >= 0) {
-                    // Prefetch next top-k into the buffer while current is being accumulated.
-                    int next_slot = move_mask_and_load(load_stage_idx ^ 1);
-
-                    // Wait for current slot's load.
-                    combine_load_barriers[load_stage_idx]->wait(combine_phase);
-
+                while (num_inflight > 0) {
+                    // Accumulate
+                    const uint32_t current_stage_idx = load_stage_idx;
+                    combine_load_barriers[current_stage_idx]->wait(combine_phases[current_stage_idx]);
+                    const int active_slot = active_slots[current_stage_idx];
                     if constexpr (kUseFp8Combine) {
-                        // Per-slot SF base for this token.
                         const uint8_t* sf_token_ptr =
                             combine_sf_buffer.get_rank_buffer(static_cast<uint32_t>(active_slot))
                                               .get_data_buffer(token_idx).get_base_ptr<uint8_t>();
                         #pragma unroll
                         for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
-                            const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
+                            const auto uint4_values = combine_load_buffer[current_stage_idx][j * 32 + lane_idx];
                             // SF for the 16 elements at offset (chunk_elem_offset + (j*32 + lane)*16);
                             // since 16 < 128, all 16 elements share a single SF byte.
                             const uint32_t sf_idx =
@@ -1914,16 +1981,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     } else {
                         #pragma unroll
                         for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                            const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
+                            const auto uint4_values = combine_load_buffer[current_stage_idx][j * 32 + lane_idx];
                             const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
                             #pragma unroll
                             for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
                                 ptx::accumulate(reduced[j * kNumElemsPerUint4 + l], bf16_values[l]);
                         }
                     }
-                    combine_phase ^= load_stage_idx;
-                    load_stage_idx ^= 1;
-                    active_slot = next_slot;
+                    combine_phases[current_stage_idx] ^= 1;
+                    -- num_inflight;
+
+                    // Refill the consumed stage while the other stages remain in flight
+                    active_slots[current_stage_idx] = move_mask_and_load(current_stage_idx);
+                    num_inflight += active_slots[current_stage_idx] >= 0;
+                    load_stage_idx = current_stage_idx == kNumCombineStages - 1 ? 0 : current_stage_idx + 1;
                 }
 
                 // Cast & write to smem store-buffer.
@@ -1979,8 +2050,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         combine_store_buffer, kNumChunkBytes);
                     cute::tma_store_arrive();
                 }
-                __syncwarp();
-            }
+            __syncwarp();
+        }
+
+        if constexpr (kStreamingCombine) {
+            // Dispatch may clear arrival counters only after every consumer warp is done.
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         }
     }
 #else
