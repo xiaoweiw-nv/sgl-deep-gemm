@@ -46,6 +46,9 @@ struct MegaMoEConfig {
     // Overlap the cross-rank completion barrier with token combine reduction
     bool streaming_combine;
 
+    // Repack L2 rows in shared memory and use one 256B remote TMA store per row
+    bool tma_l2_store;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -63,7 +66,8 @@ struct MegaMoEConfig {
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull
-           << ", streaming_combine=" << config.streaming_combine << ")";
+           << ", streaming_combine=" << config.streaming_combine
+           << ", tma_l2_store=" << config.tma_l2_store << ")";
         return os;
     }
 };
@@ -397,6 +401,9 @@ static MegaMoEConfig get_mega_moe_config(
         num_bytes_per_pull = pull_bytes_override;
     }
     const bool streaming_combine = get_env<int>("DG_MEGA_STREAMING_COMBINE", 0) > 0;
+    const bool tma_l2_store = get_env<int>(
+        "DG_MEGA_TMA_L2_STORE",
+        use_target_batch_tuning and num_tokens == 128 ? 1 : 0) > 0;
     // Pipeline
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
         SM100ArchSpec::smem_capacity,
@@ -417,7 +424,8 @@ static MegaMoEConfig get_mega_moe_config(
         num_stages, num_combine_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull,
-        streaming_combine
+        streaming_combine,
+        tma_l2_store
     };
 
     // Print configs for the first time

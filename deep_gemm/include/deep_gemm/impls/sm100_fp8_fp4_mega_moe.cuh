@@ -69,6 +69,7 @@ template <
     bool kUseFp8Combine = false,
     bool kWeightIsFP8,
     bool kStreamingCombine,
+    bool kUseTMAL2Store,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -1625,6 +1626,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Wait shared memory release from previous NVLink store
                         // NOTES: skip for the first store block since the prior full barrier already ensures completion
                         if (i == 0 and s > 0) {
+                            if constexpr (kUseTMAL2Store and not kUseFp8Combine)
+                                ptx::tma_store_wait<0>();
                             ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
                         }
 
@@ -1662,30 +1665,91 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t row_in_atom = (warp_idx_in_wg * 2 + lane_idx / 16) % ATOM_M;
                     const uint32_t bank_group_idx = lane_idx % 8;
 
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
-                        const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
-                        const uint32_t m_idx_in_block =
-                            epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                    if constexpr (kUseTMAL2Store and not kUseFp8Combine) {
+                        uint4 row_values[kNumRowsPerWarp];
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
+                            const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
+                            const uint32_t m_idx_in_block =
+                                epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                            const auto smem_ptr = smem_cd_l2 +
+                                epilogue_wg_idx * STORE_BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
+                                (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
+                                row_in_store * kSwizzleCDMode +
+                                (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
+                            row_values[j] = m_idx_in_block < valid_m ?
+                                ptx::ld_shared(reinterpret_cast<uint4*>(smem_ptr)) : make_uint4(0, 0, 0, 0);
+                        }
 
-                        // Skip padding rows beyond the actual token count for this expert
-                        if (m_idx_in_block >= valid_m)
-                            break;
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
+                            const uint32_t row_selector = lane_idx / 16;
+                            const uint32_t logical_group_idx = lane_idx % 16;
+                            const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + row_selector;
+                            const uint32_t m_idx_in_block =
+                                epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                            if (m_idx_in_block < valid_m) {
+                                const auto row_major_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                                    row_in_store * BLOCK_N * sizeof(nv_bfloat16) +
+                                    logical_group_idx * sizeof(uint4);
+                                ptx::st_shared(row_major_ptr,
+                                               row_values[j].x, row_values[j].y,
+                                               row_values[j].z, row_values[j].w);
+                            }
+                        }
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
-                        const auto src_metadata = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
-                        const uint32_t dst_rank_idx = src_metadata.rank_idx;
-                        const uint32_t dst_token_idx = src_metadata.token_idx;
-                        const uint32_t dst_topk_idx = src_metadata.topk_idx;
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
+                            const uint32_t row_selector = lane_idx / 16;
+                            const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + row_selector;
+                            const uint32_t m_idx_in_block =
+                                epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                            if (m_idx_in_block < valid_m and (lane_idx % 16) == 0) {
+                                const auto src_metadata = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                                const uint32_t dst_rank_idx = src_metadata.rank_idx;
+                                const uint32_t dst_token_idx = src_metadata.token_idx;
+                                const uint32_t dst_topk_idx = src_metadata.topk_idx;
+                                const auto dst_token = combine_token_buffer.get_rank_buffer(dst_topk_idx)
+                                                                           .get_data_buffer(dst_token_idx);
+                                const auto dst_ptr = math::advance_ptr<uint8_t>(
+                                    dst_token.get_base_ptr(),
+                                    n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)));
+                                const auto row_major_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                                    row_in_store * BLOCK_N * sizeof(nv_bfloat16);
+                                cute::tma_store_fence();
+                                ptx::tma_store_1d(
+                                    sym_buffer.map(dst_ptr, dst_rank_idx),
+                                    row_major_ptr,
+                                    BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16)));
+                                cute::tma_store_arrive();
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
+                            const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
+                            const uint32_t m_idx_in_block =
+                                epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
 
-                        // Read from shared memory
-                        const auto smem_ptr = smem_cd_l2 +
-                            epilogue_wg_idx * STORE_BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
-                            (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
-                            row_in_store * kSwizzleCDMode +
-                            (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
-                        const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
+                            // Skip padding rows beyond the actual token count for this expert
+                            if (m_idx_in_block >= valid_m)
+                                break;
 
-                        if constexpr (kUseFp8Combine) {
+                            const auto src_metadata = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                            const uint32_t dst_rank_idx = src_metadata.rank_idx;
+                            const uint32_t dst_token_idx = src_metadata.token_idx;
+                            const uint32_t dst_topk_idx = src_metadata.topk_idx;
+
+                            // Read from shared memory
+                            const auto smem_ptr = smem_cd_l2 +
+                                epilogue_wg_idx * STORE_BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16)) +
+                                (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
+                                row_in_store * kSwizzleCDMode +
+                                (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
+                            const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
+
+                            if constexpr (kUseFp8Combine) {
                             // Stream B: BF16 (in `packed`) → FP8 E4M3 + per-row UE8M0 SF.
                             //
                             // 16 lanes (lane_idx & ~15u) cover one row's
@@ -1764,11 +1828,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 dst_token.get_base_ptr(),
                                 n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
                             *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+                            }
                         }
                     }
                 }
 
                 // Ensure the next epilogue safe to use shared memory
+                if constexpr (kUseTMAL2Store and not kUseFp8Combine)
+                    ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
 
                 if constexpr (kStreamingCombine) {
@@ -1946,7 +2013,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     if constexpr (kUseFp8Combine) {
                         const uint8_t* sf_token_ptr =
                             combine_sf_buffer.get_rank_buffer(static_cast<uint32_t>(active_slot))
-                                              .get_data_buffer(token_idx).get_base_ptr<uint8_t>();
+                                              .get_data_buffer(token_idx).template get_base_ptr<uint8_t>();
                         #pragma unroll
                         for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
                             const auto uint4_values = combine_load_buffer[current_stage_idx][j * 32 + lane_idx];

@@ -179,6 +179,17 @@ def _assert_megamoe_contract(
             f'{op_name} requires FP4-packed l2 weights, got FP8')
 
 
+def _resolve_num_tokens(y: torch.Tensor, num_tokens: Optional[int]) -> int:
+    y_rows = y.size(0)
+    if num_tokens is None:
+        return y_rows
+    if not isinstance(num_tokens, int) or isinstance(num_tokens, bool):
+        raise TypeError(f'num_tokens must be an integer, got {type(num_tokens).__name__}')
+    if num_tokens < 0 or num_tokens > y_rows:
+        raise ValueError(f'num_tokens must satisfy 0 <= num_tokens <= y.size(0), got {num_tokens} and {y_rows}')
+    return num_tokens
+
+
 def transform_weights_for_mega_moe(
     l1_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     l2_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -209,7 +220,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      recipe: Tuple[int, int, int] = (1, 1, 32),
                      activation: str = 'swiglu',
                      activation_clamp: Optional[float] = None,
-                     fast_math: bool = True):
+                     fast_math: bool = True,
+                     num_tokens: Optional[int] = None):
+    num_tokens = _resolve_num_tokens(y, num_tokens)
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
     _assert_megamoe_contract('fp8_fp4_mega_moe', 'fp8xfp4',
@@ -226,7 +239,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        sym_buffer.num_ring_tokens
+        sym_buffer.num_ring_tokens,
+        num_tokens
     )
 
 
@@ -238,7 +252,9 @@ def fp8_fp8_mega_moe(y: torch.Tensor,
                      recipe: Tuple[int, int, int] = (1, 1, 32),
                      activation: str = 'swiglu',
                      activation_clamp: Optional[float] = None,
-                     fast_math: bool = True):
+                     fast_math: bool = True,
+                     num_tokens: Optional[int] = None):
+    num_tokens = _resolve_num_tokens(y, num_tokens)
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
     _assert_megamoe_contract('fp8_fp8_mega_moe', 'fp8xfp8',
@@ -255,7 +271,8 @@ def fp8_fp8_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        sym_buffer.num_ring_tokens
+        sym_buffer.num_ring_tokens,
+        num_tokens
     )
 
 def bf16_mega_moe(y: torch.Tensor,
@@ -265,7 +282,9 @@ def bf16_mega_moe(y: torch.Tensor,
                   cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                   activation: str = 'swiglu',
                   activation_clamp: Optional[float] = None,
-                  fast_math: bool = True):
+                  fast_math: bool = True,
+                  num_tokens: Optional[int] = None):
+    num_tokens = _resolve_num_tokens(y, num_tokens)
     _C.bf16_mega_moe(
         y,
         l1_weights,
@@ -279,7 +298,8 @@ def bf16_mega_moe(y: torch.Tensor,
         sym_buffer.num_topk,
         activation, activation_clamp,
         fast_math,
-        sym_buffer.num_ring_tokens
+        sym_buffer.num_ring_tokens,
+        num_tokens
     )
 
 

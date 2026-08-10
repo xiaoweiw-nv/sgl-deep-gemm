@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import random
 import sys
@@ -45,12 +46,51 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     is_fp8xfp8 = args.mma_type == 'fp8xfp8'
     assert is_bf16xbf16 or is_fp8xfp8 or args.mma_type == 'fp8xfp4'
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
-    num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
-        if args.num_tokens == 0 else args.num_tokens
+    if args.num_tokens_per_rank_json:
+        configured_token_counts = json.loads(args.num_tokens_per_rank_json)
+        assert isinstance(configured_token_counts, list), '--num-tokens-per-rank-json must be a JSON list'
+        assert len(configured_token_counts) == num_ranks, (
+            f'--num-tokens-per-rank-json length {len(configured_token_counts)} != world size {num_ranks}')
+        for idx, count in enumerate(configured_token_counts):
+            assert isinstance(count, int) and not isinstance(count, bool), (
+                f'token count for rank {idx} must be an integer, got {count!r}')
+            assert 0 <= count <= num_max_tokens_per_rank, (
+                f'token count for rank {idx} must satisfy 0 <= count <= '
+                f'{num_max_tokens_per_rank}, got {count}')
+        num_tokens = configured_token_counts[rank_idx]
+    else:
+        num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
+            if args.num_tokens == 0 else args.num_tokens
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
-    assert num_tokens <= num_max_tokens_per_rank
+    assert 0 <= num_tokens <= num_max_tokens_per_rank
+    token_counts = [None] * num_ranks
+    dist.all_gather_object(token_counts, num_tokens)
+    y_rows_per_rank = [max(count, 1) for count in token_counts]
+    zero_ranks = sum(count == 0 for count in token_counts)
+    one_ranks = sum(count == 1 for count in token_counts)
+    padded_y_rows_for_zero = all(
+        y_rows_per_rank[idx] == 1 for idx, count in enumerate(token_counts) if count == 0)
+    if args.expect_zero_ranks is not None:
+        assert zero_ranks == args.expect_zero_ranks, (
+            f'expected {args.expect_zero_ranks} zero-token ranks, got {zero_ranks}: {token_counts}')
+    if args.expect_one_ranks is not None:
+        assert one_ranks == args.expect_one_ranks, (
+            f'expected {args.expect_one_ranks} one-token ranks, got {one_ranks}: {token_counts}')
+    if args.expect_padded_y_rows_for_zero:
+        assert padded_y_rows_for_zero, (
+            f'zero-token ranks must allocate one physical y row: tokens={token_counts}, y_rows={y_rows_per_rank}')
+    if rank_idx == 0:
+        print('MIXED_TOKEN_SEMANTICS_JSON ' + json.dumps({
+            'token_counts': token_counts,
+            'y_rows_per_rank': y_rows_per_rank,
+            'zero_ranks': zero_ranks,
+            'one_ranks': one_ranks,
+            'padded_y_rows_for_zero': padded_y_rows_for_zero,
+        }, sort_keys=True), flush=True)
+    dist.barrier()
+    dist_print(f' > Tokens per rank: {token_counts}', once_in_node=True)
     use_fp4_acts = not is_bf16xbf16 and os.environ.get('DG_USE_FP4_ACTS', '0') != '0'
     if use_fp4_acts and is_fp8xfp8:
         raise AssertionError('DG_USE_FP4_ACTS is only supported with fp8xfp4 MegaMoE')
@@ -140,18 +180,19 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-        y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+        y = torch.empty((max(num_tokens, 1), hidden), dtype=torch.bfloat16, device='cuda')
         kernel_kwargs = dict(
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation_clamp=args.activation_clamp,
-            fast_math=bool(args.fast_math))
+            fast_math=bool(args.fast_math),
+            num_tokens=num_tokens)
         mega_fn = (deep_gemm.bf16_mega_moe if is_bf16xbf16 else
                    deep_gemm.fp8_fp8_mega_moe if is_fp8xfp8 else
                    deep_gemm.fp8_fp4_mega_moe)
         mega_fn(**kernel_kwargs)
-        return y, cumulative_local_expert_recv_stats_fused
+        return y[:num_tokens], cumulative_local_expert_recv_stats_fused
 
     dist_print('Config:', once_in_node=True)
     dist_print(f' > MMA: {args.mma_type}', once_in_node=True)
@@ -342,6 +383,14 @@ if __name__ == '__main__':
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192, help='Number of maximum tokens per rank')
     parser.add_argument('--num-tokens', type=int, default=0, help='Number of tokens per rank (follow max minus removed if 0)')
     parser.add_argument('--num-max-removed-tokens', type=int, default=0, help='Maximum number of tokens to remove')
+    parser.add_argument('--num-tokens-per-rank-json', type=str, default='',
+                        help='JSON list overriding semantic token count for each rank')
+    parser.add_argument('--expect-zero-ranks', type=int, default=None,
+                        help='Assert the gathered semantic token counts contain this many zero-token ranks')
+    parser.add_argument('--expect-one-ranks', type=int, default=None,
+                        help='Assert the gathered semantic token counts contain this many one-token ranks')
+    parser.add_argument('--expect-padded-y-rows-for-zero', action='store_true',
+                        help='Assert zero-token ranks use one physical y row for TVM FFI')
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')

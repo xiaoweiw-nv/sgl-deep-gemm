@@ -719,7 +719,7 @@ void dg_fp8_fp4_mega_moe(TensorView y, TensorView l1_weights, TensorView l1_weig
                         Optional<TensorView> cumulative_local_expert_recv_stats, TensorView sym_buffer, Array<int64_t> sym_buffer_ptrs,
                         int64_t rank_idx, int64_t num_max_tokens_per_rank, int64_t num_experts, int64_t num_topk,
                         Tuple<int64_t, int64_t, int64_t> recipe, std::string activation, Optional<double> activation_clamp_opt,
-                        bool fast_math, int64_t num_ring_tokens) {
+                        bool fast_math, int64_t num_ring_tokens, int64_t num_tokens) {
     auto c_val = cumulative_local_expert_recv_stats.has_value()? std::optional<torch::Tensor>(convert_to_torch_tensor(cumulative_local_expert_recv_stats.value())) : std::nullopt;
     auto act_clamp_opt_val = activation_clamp_opt.has_value()? std::optional<float>(static_cast<float>(activation_clamp_opt.value())) : std::nullopt;
     std::vector<int64_t> sym_buffer_ptrs_val;
@@ -738,7 +738,7 @@ void dg_fp8_fp4_mega_moe(TensorView y, TensorView l1_weights, TensorView l1_weig
         c_val, convert_to_torch_tensor(sym_buffer), sym_buffer_ptrs_val, static_cast<int>(rank_idx),
         static_cast<int>(num_max_tokens_per_rank), static_cast<int>(num_experts),
         static_cast<int>(num_topk), recipe_val, activation, act_clamp_opt_val, fast_math,
-        static_cast<int>(num_ring_tokens)
+        static_cast<int>(num_ring_tokens), static_cast<int>(num_tokens)
     );
 }
 
@@ -747,7 +747,7 @@ void dg_bf16_mega_moe(TensorView y, TensorView l1_weights, TensorView l2_weights
                       Array<int64_t> sym_buffer_ptrs, int64_t rank_idx,
                       int64_t num_max_tokens_per_rank, int64_t num_experts, int64_t num_topk,
                       std::string activation, Optional<double> activation_clamp_opt, bool fast_math,
-                      int64_t num_ring_tokens) {
+                      int64_t num_ring_tokens, int64_t num_tokens) {
     auto c_val = cumulative_local_expert_recv_stats.has_value()? std::optional<torch::Tensor>(convert_to_torch_tensor(cumulative_local_expert_recv_stats.value())) : std::nullopt;
     auto act_clamp_opt_val = activation_clamp_opt.has_value()? std::optional<float>(static_cast<float>(activation_clamp_opt.value())) : std::nullopt;
     std::vector<int64_t> sym_buffer_ptrs_val;
@@ -764,7 +764,7 @@ void dg_bf16_mega_moe(TensorView y, TensorView l1_weights, TensorView l2_weights
         c_val, convert_to_torch_tensor(sym_buffer), sym_buffer_ptrs_val, static_cast<int>(rank_idx),
         static_cast<int>(num_max_tokens_per_rank), static_cast<int>(num_experts),
         static_cast<int>(num_topk), activation, act_clamp_opt_val, fast_math,
-        static_cast<int>(num_ring_tokens)
+        static_cast<int>(num_ring_tokens), static_cast<int>(num_tokens)
     );
 }
 

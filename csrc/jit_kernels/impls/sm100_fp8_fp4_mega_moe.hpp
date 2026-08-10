@@ -90,6 +90,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}
     >);
 }};
@@ -113,7 +114,8 @@ static void __instantiate_kernel() {{
     args.use_mxf4_kind ? "true" : "false",
     args.use_fp8_combine ? "true" : "false",
     args.weight_fp8 ? "true" : "false",
-    args.config.streaming_combine ? "true" : "false");
+    args.config.streaming_combine ? "true" : "false",
+    args.config.tma_l2_store ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

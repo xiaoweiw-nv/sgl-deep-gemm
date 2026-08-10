@@ -212,13 +212,15 @@ static void fp8_fp4_mega_moe(
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
-    const int& num_ring_tokens
+    const int& num_ring_tokens,
+    const int& num_tokens
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
     // Config checks
-    const auto num_tokens = static_cast<int>(y.size(0));
+    DG_HOST_ASSERT(num_tokens >= 0);
+    DG_HOST_ASSERT(num_tokens <= y.size(0));
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DG_HOST_ASSERT(activation == "swiglu");
@@ -331,10 +333,12 @@ static void bf16_mega_moe(
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
-    const int& num_ring_tokens
+    const int& num_ring_tokens,
+    const int& num_tokens
 ) {
     // Config checks
-    const auto num_tokens = static_cast<int>(y.size(0));
+    DG_HOST_ASSERT(num_tokens >= 0);
+    DG_HOST_ASSERT(num_tokens <= y.size(0));
     DG_HOST_ASSERT(activation == "swiglu");
 
     // Activation checks
