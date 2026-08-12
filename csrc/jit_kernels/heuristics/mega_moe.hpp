@@ -254,9 +254,13 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
     // Barriers (stage-independent): dispatch + tensor memory full/empty + combine
+    // + 4 dynamic-scheduler task barriers (always present in SharedStorage)
     const int smem_barriers = (
         num_dispatch_warps + kNumEpilogueStages * 2 +
-        num_epilogue_warps * num_combine_stages) * 8;
+        num_epilogue_warps * num_combine_stages + 4) * 8;
+
+    // Dynamic-scheduler task-info stream: 2 x 32B TaskInfo plus alignment slack
+    const int smem_task_infos = 80;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
@@ -280,7 +284,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_size_per_stage = smem_a_size_per_stage + smem_b_size_per_stage + smem_sfa_per_stage + smem_sfb_per_stage + 2 * 8;
 
     // Fixed total
-    const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction + smem_barriers + smem_tmem_ptr;
+    const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction +
+                           smem_task_infos + smem_barriers + smem_tmem_ptr;
 
     // Select maximum number of stages
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;

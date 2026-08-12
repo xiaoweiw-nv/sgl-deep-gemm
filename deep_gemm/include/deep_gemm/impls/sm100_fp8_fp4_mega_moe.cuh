@@ -70,6 +70,29 @@ template <
     bool kWeightIsFP8,
     bool kStreamingCombine,
     bool kUseTMAL2Store,
+    // ====== 559d79f scheduler port — DG_MEGA_DYNAMIC_SCHED ======
+    // 0 = static expert-wave scheduler (unchanged reference arm).
+    // 1 = STAGE-POOL dynamic scheduler (corrected design): clusters with
+    //     cluster_idx < kNumL1PoolSMs/2 claim only Linear1 (FC1) tasks; the
+    //     rest claim only Linear2 (FC2) tasks. FC1->FC2 backpressure is the
+    //     bounded l2 token-ring credit; slow combine writes block only the
+    //     FC2 pool's own pipeline, never ready FC1 tasks on FC1-pool SMs.
+    // 2 = LEGACY interleaved dynamic scheduler (verbatim upstream 559d79f):
+    //     one mixed task stream per CTA-pair, L1 warmup + 1:1 alternation.
+    // In every dynamic mode a scheduler warp (leader CTA, warp
+    // kNumDispatchWarps + 3) claims tile tasks from global atomic counters
+    // and publishes one TaskInfo stream that all four role loops consume in
+    // identical order. The MXFP8 data path, producer-SM dispatch contract,
+    // ring/SF layouts, combine paths, and all other tuning are unchanged.
+    uint32_t kDynamicSchedMode = 0,
+    uint32_t kNumL1PoolSMs = 0,
+    // ====== Mechanism trace (debug only) — DG_MEGA_TRACE ======
+    // When true, selected threads append 32-byte events (clock64, sm, stage,
+    // event kind, task identity, aux) to a global ring buffer:
+    //   trace_buf[0] = atomic event cursor, trace_buf[1] = event capacity,
+    //   events start at trace_buf[8] (64B-aligned), 4 x u64 per event.
+    // Zero-overhead when false (all sites are `if constexpr` guarded).
+    bool kTraceEnabled = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -96,10 +119,40 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_sf,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
-                            const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights_sf) {
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights_sf,
+                            unsigned long long* trace_buf) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
+
+    // Derived scheduler-mode helpers
+    constexpr bool kUseDynamicSched = kDynamicSchedMode > 0;
+    DG_STATIC_ASSERT(kDynamicSchedMode <= 2, "Invalid dynamic scheduler mode");
+    DG_STATIC_ASSERT(kDynamicSchedMode != 1 or
+                     (kNumL1PoolSMs >= 2 and kNumL1PoolSMs % 2 == 0 and kNumL1PoolSMs < kNumSMs),
+                     "Pool mode needs an even, non-empty, non-total FC1 SM pool");
+
+    // Mechanism-trace event recorder (debug only; compiled out when disabled).
+    // stage: 0=FC1 1=FC2 2=combine 3=sched; event: 0=start 1=end 2=stall_begin
+    // 3=stall_end 4=claim.
+    const auto trace_event = [&](const uint32_t& stage, const uint32_t& event,
+                                 const uint32_t& task_id, const uint32_t& sub_id,
+                                 const unsigned long long& aux) {
+        if constexpr (kTraceEnabled) {
+            if (trace_buf != nullptr) {
+                const unsigned long long cap = trace_buf[1];
+                const auto slot = atomicAdd(trace_buf, 1ull);
+                if (slot < cap) {
+                    auto e = trace_buf + 8 + slot * 4;
+                    e[0] = static_cast<unsigned long long>(clock64());
+                    e[1] = (static_cast<unsigned long long>(blockIdx.x) << 32) |
+                           (static_cast<unsigned long long>(stage) << 8) | event;
+                    e[2] = (static_cast<unsigned long long>(task_id) << 32) | sub_id;
+                    e[3] = aux;
+                }
+            }
+        }
+    };
 
     // Template checks
     DG_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
@@ -353,6 +406,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         Barrier tmem_full_barriers[kNumEpilogueStages];
         Barrier tmem_empty_barriers[kNumEpilogueStages];
         Barrier combine_barriers[kNumEpilogueWarps * kNumCombineStages];
+        Barrier task_info_full_barriers[2];
+        Barrier task_info_empty_barriers[2];
+        // Dynamic-scheduler task stream. Deliberately OUTSIDE the reusable prefix
+        // (below `dispatch_barriers`): the combine phase reuses smem from offset 0
+        // up to `kNumReusableSmemBytes`, and there is no barrier ordering the A/B
+        // loaders' final sentinel read against the first combine store.
+        sched::TaskInfo task_infos[2];
         uint32_t tmem_ptr_in_smem;
     };
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
@@ -426,6 +486,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = 0; i < kNumEpilogueWarps * kNumCombineStages; ++ i)
                 shared_storage.combine_barriers[i].init(1);
+            if constexpr (kUseDynamicSched) {
+                // Full: one publishing arrival per CTA (with expected-tx bytes).
+                // Empty: released once per epilogue thread on both CTAs.
+                #pragma unroll
+                for (uint32_t i = 0; i < 2; ++ i) {
+                    shared_storage.task_info_full_barriers[i].init(1);
+                    shared_storage.task_info_empty_barriers[i].init(2 * kNumEpilogueThreads);
+                }
+            }
         }
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 3) {
@@ -436,14 +505,36 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // and `barrier.cluster.wait.aligned` is by default `.acquire`
     comm::cluster_sync_with_relaxed_arrive();
 
-    // Task scheduler
-    auto scheduler = sched::MegaMoEScheduler<
-        BLOCK_M, BLOCK_N, BLOCK_K,
-        L1_SHAPE_N, L1_SHAPE_K,
-        L2_SHAPE_N, L2_SHAPE_K,
-        kNumExpertsPerRank,
-        kNumExpertsPerWave,
-        kNumSMs, kNumRanks, kNumProducerSMs>(workspace);
+    // Task scheduler: static expert-wave scheduler by default, or the ported
+    // 559d79f dynamic task-stream scheduler under `kUseDynamicSched`. Both expose
+    // the same `for_each_block` / accessor surface, so role loops are shared.
+    auto scheduler = [&]() {
+        if constexpr (kUseDynamicSched) {
+            return sched::DynamicMegaMoEScheduler<
+                BLOCK_M, BLOCK_N, BLOCK_K,
+                L1_SHAPE_N, L1_SHAPE_K,
+                L2_SHAPE_N, L2_SHAPE_K,
+                kNumExpertsPerRank,
+                kNumSMs, kNumRanks, kNumProducerSMs,
+                kNumRingBlocks,
+                /*kSchedMode=*/ kDynamicSchedMode == 0 ? 2u : kDynamicSchedMode,
+                /*kNumL1PoolClusters=*/ kNumL1PoolSMs / 2>(
+                    workspace,
+                    shared_storage.task_info_full_barriers,
+                    shared_storage.task_info_empty_barriers,
+                    shared_storage.task_infos);
+        } else {
+            return sched::MegaMoEScheduler<
+                BLOCK_M, BLOCK_N, BLOCK_K,
+                L1_SHAPE_N, L1_SHAPE_K,
+                L2_SHAPE_N, L2_SHAPE_K,
+                kNumExpertsPerRank,
+                kNumExpertsPerWave,
+                kNumSMs, kNumRanks, kNumProducerSMs>(workspace);
+        }
+    }();
+    if constexpr (kTraceEnabled and kUseDynamicSched)
+        scheduler.trace_buf = trace_buf;
 
     // MMA pipeline and TMA phases
     uint32_t stage_idx = 0, phase = 0;
@@ -805,6 +896,28 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
+            if constexpr (kUseDynamicSched) {
+                // Clear the global schedule task counters for the next launch.
+                // Without this, CUDA-graph replay (or any relaunch) would start
+                // with non-zero claim counters and deadlock in the warmup phase.
+                //
+                // ORDERING DEPENDENCY: this is only safe because in BOTH
+                // `kStreamingCombine` settings a grid-wide `comm::nvlink_barrier`
+                // sits between "every epilogue consumed the sentinel" and this
+                // point (streaming: the dispatch-side barrier above; otherwise:
+                // the epilogue-side barrier before it releases
+                // `kDispatchWithEpilogueBarrierIdx`). Every scheduler warp
+                // publishes the sentinel — its last task-counter access —
+                // strictly before its SM's epilogue can consume it, so no
+                // scheduler warp on any rank/SM can still be spinning on these
+                // counters here. Do not reorder or remove those barriers
+                // without re-deriving this.
+                if (warp_idx == 0 and cute::elect_one_sync()) {
+                    *workspace.get_l1_task_count_ptr() = 0;
+                    *workspace.get_l2_task_count_ptr() = 0;
+                }
+                __syncwarp();
+            }
         } else {
             // Other SMs: clean blocks
             for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
@@ -840,12 +953,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     if constexpr (kUseFullPoolFP8FP4Path) {
                         *workspace.get_l1_arrival_count_ptr(pool_block_idx) = 0;
                         *workspace.get_l2_arrival_mask_ptr(pool_block_idx) = 0;
+                        if constexpr (kStreamingCombine)
+                            *workspace.get_l2_out_count_ptr(get_ring_block_idx(pool_block_idx)) = 0;
                     } else {
                         const auto ring_block_idx = get_ring_block_idx(pool_block_idx);
                         *workspace.get_l1_full_count_ptr(ring_block_idx) = 0;
                         *workspace.get_l1_empty_count_ptr(ring_block_idx) = 0;
                         *workspace.get_l2_full_count_ptr(ring_block_idx) = 0;
                         *workspace.get_l2_empty_count_ptr(ring_block_idx) = 0;
+                        if constexpr (kStreamingCombine)
+                            *workspace.get_l2_out_count_ptr(ring_block_idx) = 0;
                     }
                 }
                 __syncwarp();
@@ -910,7 +1027,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 } else {
                     const auto ptr = workspace.get_l2_full_count_ptr(ring_block_idx);
                     const auto num_expected_blocks = (L2_SHAPE_K / BLOCK_N) * 2 * (get_ring_wave_idx(pool_block_idx) + 1);
-                    while (ptx::ld_acq(ptr) != num_expected_blocks);
+                    if constexpr (kTraceEnabled) {
+                        // FC2 data starvation (waiting on FC1 output), paired events
+                        bool did_stall = false;
+                        if (lane_idx == 0) {
+                            const auto observed = ptx::ld_acq(ptr);
+                            did_stall = observed != num_expected_blocks;
+                            if (did_stall)
+                                trace_event(1u, /*stall_begin*/ 2u, pool_block_idx, ring_block_idx,
+                                            (static_cast<unsigned long long>(observed) << 32) |
+                                            num_expected_blocks);
+                        }
+                        while (ptx::ld_acq(ptr) != num_expected_blocks);
+                        if (did_stall)
+                            trace_event(1u, /*stall_end*/ 3u, pool_block_idx, ring_block_idx,
+                                        num_expected_blocks);
+                    } else {
+                        while (ptx::ld_acq(ptr) != num_expected_blocks);
+                    }
                 }
             }
 
@@ -1235,6 +1369,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
+        // Dynamic-scheduler warp: claim and publish the task stream (leader CTA only)
+        if constexpr (kUseDynamicSched) {
+            if (is_leader_cta)
+                scheduler.mainloop(num_tokens);
+        }
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -1282,6 +1421,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             tmem_full_barriers[accum_stage_idx]->wait(accum_phase);
             ptx::tcgen05_after_thread_sync();
 
+            // Dynamic scheduler: the task is now consumed by every upstream role
+            // (A/B loads and the UMMA for this tile precede this wait), so the
+            // schedule slot can be released. No-op under the static scheduler.
+            scheduler.release_task_info();
+
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
             const uint32_t valid_m = ptx::exchange(scheduler.template get_valid_m<false>(), 0);
@@ -1291,12 +1435,37 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t pool_m_idx = pool_block_idx * BLOCK_M;       // Full-pool offset for non-ring metadata
             uint32_t n_idx = n_block_idx * BLOCK_N;
 
+            if constexpr (kTraceEnabled) {
+                if (epilogue_warp_idx == 0 and lane_idx == 0)
+                    trace_event(block_phase == sched::BlockPhase::Linear2 ? 1u : 0u, /*start*/ 0u,
+                                pool_block_idx, n_block_idx, valid_m);
+            }
+
             if (block_phase == sched::BlockPhase::Linear1) {
                 // Wait L2 block empty
                 if constexpr (not kRingCoversFullPool) {
                     const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
                     const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * get_ring_wave_idx(pool_block_idx);
-                    while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+                    if constexpr (kTraceEnabled) {
+                        // Record a no-credit stall only when the credit is not yet
+                        // available; stall_end pairs with stall_begin exactly
+                        // (aux = observed<<32 | target)
+                        bool did_stall = false;
+                        if (epilogue_warp_idx == 0 and lane_idx == 0) {
+                            const auto observed = ptx::ld_acq(l2_empty_ptr);
+                            did_stall = observed != num_expected_blocks;
+                            if (did_stall)
+                                trace_event(0u, /*stall_begin*/ 2u, pool_block_idx, ring_block_idx,
+                                            (static_cast<unsigned long long>(observed) << 32) |
+                                            num_expected_blocks);
+                        }
+                        while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+                        if (did_stall)
+                            trace_event(0u, /*stall_end*/ 3u, pool_block_idx, ring_block_idx,
+                                        num_expected_blocks);
+                    } else {
+                        while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+                    }
                 }
 
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
@@ -1587,9 +1756,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
+                if constexpr (kTraceEnabled) {
+                    if (epilogue_warp_idx == 0 and lane_idx == 0)
+                        trace_event(0u, /*end*/ 1u, pool_block_idx, n_block_idx, 0ull);
+                }
             } else {
-                // Increment L2 empty count for this physical slot (one per N block)
-                if constexpr (not kRingCoversFullPool and not kStreamingCombine) {
+                // Return the l2 ring CREDIT for this physical slot (one per N block).
+                // Safe at FC2-task start: the MMA has already consumed the ring
+                // slot's FP8 data through all K blocks. Returned here in BOTH
+                // combine modes so a wrapped-ring FC1 task never waits on NVLink
+                // combine-write completion (streaming publication uses the
+                // separate l2_out counter below).
+                if constexpr (not kRingCoversFullPool) {
                     if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                         ptx::red_add(
                             workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
@@ -1838,13 +2016,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
 
+                // FC2 end: NVLink combine writes for this task are now issued and
+                // locally complete (combine-active interval = start..this event)
+                if constexpr (kTraceEnabled) {
+                    if (epilogue_warp_idx == 0 and lane_idx == 0)
+                        trace_event(1u, /*end*/ 1u, pool_block_idx, n_block_idx, 0ull);
+                }
+
                 if constexpr (kStreamingCombine) {
-                    // Publish this M-block only after every L2 N-block has made its remote stores visible.
+                    // Publish this M-block only after every L2 N-block has made its
+                    // remote stores visible. Uses the dedicated l2_out counter, NOT
+                    // the l2_empty ring credit (already returned at task start).
                     if (epilogue_warp_idx == 0) {
                         uint32_t old_output_count = 0;
                         if (cute::elect_one_sync())
                             old_output_count = ptx::atomic_add_acq_rel(
-                                workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
+                                workspace.get_l2_out_count_ptr(ring_block_idx), 1u);
                         old_output_count = ptx::exchange(old_output_count, 0);
                         const uint32_t output_generation = pool_block_idx / kNumRingBlocks + 1;
                         const uint32_t expected_output_count =
@@ -1939,6 +2126,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
              work_idx += kNumSMs * kNumEpilogueWarps) {
             const uint32_t token_idx = work_idx / kNumChunks;
             const uint32_t chunk = work_idx % kNumChunks;
+            if constexpr (kTraceEnabled) {
+                // Sampled combine-reduce events (1 in 8) to bound trace volume
+                if (lane_idx == 0 and (work_idx & 7u) == 0)
+                    trace_event(2u, /*start*/ 0u, token_idx, chunk, 0ull);
+            }
             // Read top-k slot indices: each lane reads one slot, then broadcast via exchange
             DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
             const int stored_topk_slot_idx = lane_idx < kNumTopk ?

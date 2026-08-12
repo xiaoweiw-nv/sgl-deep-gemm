@@ -1,5 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>
+
 #include <torch/python.h>
 
 #include "../../jit/compiler.hpp"
@@ -39,6 +44,14 @@ public:
         // on the second a2a (kHidden + kHidden/128 vs kHidden*2).
         bool use_fp8_combine;
         bool weight_fp8;
+        // Scheduler mode (env `DG_MEGA_DYNAMIC_SCHED`): 0 = static expert-wave
+        // (default), 1 = stage-pool dynamic (FC1 pool / FC2+combine pool),
+        // 2 = legacy interleaved dynamic (verbatim upstream 559d79f).
+        int dynamic_sched_mode;
+        // FC1 pool size in SMs for mode 1 (env `DG_MEGA_L1_SMS` or heuristic).
+        int num_l1_pool_sms;
+        // Debug-only mechanism trace (env `DG_MEGA_TRACE`).
+        bool trace_enabled;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -46,6 +59,7 @@ public:
         int* cumulative_local_expert_recv_stats;
         int num_tokens;
         layout::SymBuffer<> sym_buffer_ptrs;
+        unsigned long long* trace_buf;
 
         // Tensormap
         CUtensorMap tensor_map_l1_acts;
@@ -91,6 +105,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
+        {}, {},
         {}
     >);
 }};
@@ -115,7 +131,9 @@ static void __instantiate_kernel() {{
     args.use_fp8_combine ? "true" : "false",
     args.weight_fp8 ? "true" : "false",
     args.config.streaming_combine ? "true" : "false",
-    args.config.tma_l2_store ? "true" : "false");
+    args.config.tma_l2_store ? "true" : "false",
+    args.dynamic_sched_mode, args.num_l1_pool_sms,
+    args.trace_enabled ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -133,10 +151,68 @@ static void __instantiate_kernel() {{
             args.tensor_map_l2_acts,
             args.tensor_map_l2_acts_sf,
             args.tensor_map_l2_weights,
-            args.tensor_map_l2_weights_sf
+            args.tensor_map_l2_weights_sf,
+            args.trace_buf
         ));
     }
 };
+
+// Debug-only mechanism-trace buffer (DG_MEGA_TRACE=1). Layout matches the
+// kernel contract: [0]=cursor, [1]=capacity (events), [8..]=4xu64 per event.
+// One lazily-allocated buffer per process; dumped and reset after every launch.
+struct MegaTraceState {
+    unsigned long long* buf = nullptr;
+    unsigned long long capacity = 0;
+};
+
+static MegaTraceState& get_mega_trace_state() {
+    static MegaTraceState state;
+    return state;
+}
+
+static unsigned long long* prepare_mega_trace_buffer() {
+    auto& state = get_mega_trace_state();
+    const auto capacity = static_cast<unsigned long long>(
+        get_env<int>("DG_MEGA_TRACE_EVENTS", 1 << 20));
+    if (state.buf == nullptr) {
+        const size_t bytes = (8 + capacity * 4) * sizeof(unsigned long long);
+        DG_CUDA_RUNTIME_CHECK(cudaMalloc(&state.buf, bytes));
+        state.capacity = capacity;
+    }
+    // Reset cursor and (re)write capacity
+    const unsigned long long header[2] = {0ull, state.capacity};
+    DG_CUDA_RUNTIME_CHECK(cudaMemcpy(state.buf, header, sizeof(header), cudaMemcpyHostToDevice));
+    return state.buf;
+}
+
+static void dump_mega_trace_buffer(const int& rank_idx) {
+    auto& state = get_mega_trace_state();
+    if (state.buf == nullptr)
+        return;
+    // Debug-only: full-device sync is acceptable here
+    DG_CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+    unsigned long long header[2] = {0, 0};
+    DG_CUDA_RUNTIME_CHECK(cudaMemcpy(header, state.buf, sizeof(header), cudaMemcpyDeviceToHost));
+    const auto num_events = std::min(header[0], state.capacity);
+    std::vector<unsigned long long> host_events(num_events * 4);
+    if (num_events > 0) {
+        DG_CUDA_RUNTIME_CHECK(cudaMemcpy(host_events.data(), state.buf + 8,
+                                         num_events * 4 * sizeof(unsigned long long),
+                                         cudaMemcpyDeviceToHost));
+    }
+    const auto path = get_env<std::string>(
+        "DG_MEGA_TRACE_FILE", std::string("/tmp/dg_mega_trace_rank") + std::to_string(rank_idx) + ".bin");
+    if (auto* f = std::fopen(path.c_str(), "ab")) {
+        // Record header: magic, rank, claimed cursor, stored events
+        const unsigned long long rec[4] = {0x4d454741545243ull /* 'MEGATRC' */,
+                                           static_cast<unsigned long long>(rank_idx),
+                                           header[0], num_events};
+        std::fwrite(rec, sizeof(unsigned long long), 4, f);
+        if (num_events > 0)
+            std::fwrite(host_events.data(), sizeof(unsigned long long), num_events * 4, f);
+        std::fclose(f);
+    }
+}
 
 static void sm100_fp8_fp4_mega_moe(
     const torch::Tensor& y,
@@ -332,6 +408,73 @@ static void sm100_fp8_fp4_mega_moe(
     const auto num_producer_sms = get_env<int>(
         "DG_MEGA_PRODUCER_SMS", use_target_batch_tuning ? target_producer_sms : num_sms);
     DG_HOST_ASSERT(num_producer_sms > 0 and num_producer_sms <= num_sms);
+
+    // Scheduler mode: 0 = static (default), 1 = stage-pool dynamic, 2 = legacy
+    // interleaved dynamic (verbatim upstream 559d79f behavior)
+    const int dynamic_sched_mode = get_env<int>("DG_MEGA_DYNAMIC_SCHED", 0);
+    DG_HOST_ASSERT(dynamic_sched_mode >= 0 and dynamic_sched_mode <= 2);
+
+    // FC1 pool size for mode 1. Default heuristic: split clusters proportional
+    // to per-M-block K-block work (L1: kNumL1Clusters * (hidden/block_k);
+    // L2: kNumL2Clusters * (intermediate/block_k)); for hidden 8192 /
+    // intermediate 2048 this is 2:1 -> ~2/3 of SMs to FC1. Author's caveat:
+    // do NOT assume more FC1 SMs is better — this is a starting point to sweep.
+    int num_l1_pool_sms = 0;
+    if (dynamic_sched_mode == 1) {
+        DG_HOST_ASSERT(num_sms >= 4 and "Pool mode needs at least 4 SMs");
+        // Cluster counts use BLOCK_N * 2 (2-CTA cluster spans two N blocks),
+        // matching the scheduler's kNumL1Clusters/kNumL2Clusters formulas
+        const long cluster_n = static_cast<long>(config.block_n) * 2;
+        const long l1_work = (static_cast<long>(intermediate_hidden) * 2 / cluster_n) *
+                             (hidden / config.block_k);
+        const long l2_work = (static_cast<long>(hidden) / cluster_n) *
+                             (intermediate_hidden / config.block_k);
+        DG_HOST_ASSERT(l1_work > 0 and l2_work > 0);
+        int derived = static_cast<int>(num_sms * l1_work / (l1_work + l2_work));
+        derived = derived / 2 * 2;
+        derived = std::max(2, std::min(derived, num_sms - 2));
+        num_l1_pool_sms = get_env<int>("DG_MEGA_L1_SMS", derived);
+        DG_HOST_ASSERT(num_l1_pool_sms >= 2 and num_l1_pool_sms % 2 == 0 and
+                       num_l1_pool_sms < num_sms);
+    }
+
+    // Debug-only mechanism trace
+    const bool trace_enabled = get_env<int>("DG_MEGA_TRACE", 0) > 0;
+    unsigned long long* trace_buf = trace_enabled ? prepare_mega_trace_buffer() : nullptr;
+
+    if (dynamic_sched_mode == 2) {
+        // Legacy interleaved mode only. (Pool mode's FC1 run-ahead is bounded by
+        // the l2 ring credits themselves; no live-frontier precondition.)
+        // A ring smaller than the schedule's live L1->L2 frontier deadlocks:
+        // dispatch cannot reuse a slot whose consumer is itself blocked behind
+        // an unclaimed L1 task. The exact per-launch check runs in the kernel
+        // (`DynamicMegaMoEScheduler::fetch_expert_recv_count`), because the
+        // actual routed M-block count is only known after dispatch. Here we
+        // only warn once if the CAP-level worst case exceeds the ring, since
+        // real decode launches are usually far below the cap. Both bounds use
+        // the EFFECTIVE launch SM count, not the physical device SM count.
+        const int num_max_pool_tokens = layout::get_num_max_pool_tokens(
+            num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+        if (config.num_ring_tokens < num_max_pool_tokens) {
+            const int num_ring_blocks = config.num_ring_tokens / config.block_m;
+            const int num_worst_case_m_blocks =
+                (num_max_pool_tokens + config.block_m - 1) / config.block_m;
+            const int num_max_live_blocks = layout::get_num_max_live_pool_blocks(
+                num_worst_case_m_blocks, num_sms, hidden, intermediate_hidden);
+            if (num_ring_blocks < num_max_live_blocks) {
+                static bool warned = false;
+                if (not warned) {
+                    warned = true;
+                    printf("[DeepGEMM] Warning: DG_MEGA_DYNAMIC_SCHED ring (%d blocks) is below the "
+                           "cap-level worst-case live frontier (%d blocks); launches whose routed "
+                           "M-block count exceeds the ring's safe frontier will fail the in-kernel "
+                           "assert. Enlarge the ring or reduce launch SMs for full-cap batches.\n",
+                           num_ring_blocks, num_max_live_blocks);
+                }
+            }
+        }
+    }
+
     const SM100FP8FP4MegaMoERuntime::Args args = {
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .hidden = hidden, .intermediate_hidden = intermediate_hidden,
@@ -344,11 +487,15 @@ static void sm100_fp8_fp4_mega_moe(
         .use_mxf4_kind = use_mxf4_kind,
         .use_fp8_combine = use_fp8_combine,
         .weight_fp8 = weight_fp8,
+        .dynamic_sched_mode = dynamic_sched_mode,
+        .num_l1_pool_sms = num_l1_pool_sms,
+        .trace_enabled = trace_enabled,
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
         .num_tokens = num_tokens,
         .sym_buffer_ptrs = layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
+        .trace_buf = trace_buf,
         .tensor_map_l1_acts = tensor_map_l1_acts,
         .tensor_map_l1_acts_sf = tensor_map_l1_acts_sf,
         .tensor_map_l1_weights = tensor_map_l1_weights,
@@ -367,6 +514,10 @@ static void sm100_fp8_fp4_mega_moe(
     const auto runtime = compiler->build(
         weight_fp8 ? "sm100_fp8_fp8_mega_moe" : "sm100_fp8_fp4_mega_moe", code);
     SM100FP8FP4MegaMoERuntime::launch(runtime, args);
+
+    // Debug-only: synchronize, dump and reset the mechanism trace
+    if (trace_enabled)
+        dump_mega_trace_buffer(rank_idx);
 }
 
 } // namespace deep_gemm

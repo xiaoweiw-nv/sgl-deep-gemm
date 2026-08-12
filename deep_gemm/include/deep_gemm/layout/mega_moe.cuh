@@ -30,6 +30,77 @@ CUTLASS_HOST_DEVICE constexpr T get_num_sf_ring_tokens(T num_ring_tokens, T bloc
     return (num_ring_tokens / block_m) * math::constexpr_align(block_m, static_cast<T>(128));
 }
 
+// ====== Dynamic-scheduler ring estimators (ported from upstream DeepGEMM 559d79f) ======
+// Host- and device-callable; shared by the JIT host heuristics (cap-level warning)
+// and the in-kernel per-launch ring assert so the two bounds can never drift.
+// NOTES: these assume the MegaMoE BLOCK_N of 128 (asserted in the dynamic scheduler).
+
+// Get minimal L1 warmup waves to ensure no L1 -> L2 deadlock
+CUTLASS_HOST_DEVICE constexpr
+int get_num_l1_warmup_waves(
+    const int& num_total_m_blocks,
+    const int& num_clusters,
+    const int& num_l1_n_clusters,
+    const int& num_l2_n_clusters) {
+    // The first L2 wave may touch multiple M blocks; all their L1 N tasks must be issued first.
+    const int num_first_l2_wave_m_blocks = math::constexpr_ceil_div(num_clusters, num_l2_n_clusters);
+    const int num_l1_warmup_clusters_for_first_l2_wave = math::constexpr_ceil_div(
+        num_first_l2_wave_m_blocks * num_l1_n_clusters, num_clusters);
+
+    // When each M block has more L1 tasks than L2 tasks, the interleaved schedule
+    // leaves `(num_l1_pair_n_blocks - num_l2_pair_n_blocks)` extra L1 tasks behind
+    // per M block. To avoid deadlock, no L2 task for an M block should be scheduled
+    // before that block's L1 tasks have been issued. The last M block is the
+    // bottleneck: it needs its own `num_l1_pair_n_blocks` L1 tasks, and the preceding
+    // `num_total_m_blocks - 1` M blocks accumulate
+    // `(num_total_m_blocks - 1) * (num_l1_pair_n_blocks - num_l2_pair_n_blocks)`
+    // pending L1 tasks, so we issue them during the warmup phase. Add one extra
+    // CTA-pair wave to cover partial-wave rounding.
+    const int num_interleave_cluster_diff_per_m_block =
+        num_l1_n_clusters > num_l2_n_clusters ? num_l1_n_clusters - num_l2_n_clusters : 0;
+    const int num_warmup_waves_for_interleave_schedule = math::constexpr_ceil_div(
+        num_l1_n_clusters + (num_total_m_blocks - 1) * num_interleave_cluster_diff_per_m_block,
+        num_clusters) + 1;
+
+    return num_l1_warmup_clusters_for_first_l2_wave > num_warmup_waves_for_interleave_schedule ?
+        num_l1_warmup_clusters_for_first_l2_wave : num_warmup_waves_for_interleave_schedule;
+}
+
+// Conservative bound on pool blocks simultaneously live between the L1 and L2
+// frontiers under the dynamic schedule.
+// NOTES: `num_sms` must be the EFFECTIVE launch SM count, not the physical device count.
+CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
+    const int& num_total_m_blocks,
+    const int& num_sms,
+    const int& hidden,
+    const int& intermediate_hidden) {
+    constexpr int kMegaMoEBlockN = 128;
+    constexpr int kNumCTAsPerCluster = 2;
+
+    DG_UNIFIED_ASSERT((intermediate_hidden * 2) % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
+    DG_UNIFIED_ASSERT(hidden % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
+    const int num_clusters = num_sms / kNumCTAsPerCluster;
+    const int num_l1_n_clusters = intermediate_hidden * 2 / (kNumCTAsPerCluster * kMegaMoEBlockN);
+    const int num_l2_n_clusters = hidden / (kNumCTAsPerCluster * kMegaMoEBlockN);
+    const int num_l1_clusters = num_total_m_blocks * num_l1_n_clusters;
+    const int num_l1_waves = math::constexpr_ceil_div(num_l1_clusters, num_clusters);
+    const int num_min_l1_warmup_waves = get_num_l1_warmup_waves(
+        num_total_m_blocks, num_clusters, num_l1_n_clusters, num_l2_n_clusters);
+    const int num_l1_warmup_waves = math::constexpr_min(num_min_l1_warmup_waves, num_l1_waves);
+    const int num_l1_warmup_clusters = math::constexpr_min(num_l1_warmup_waves * num_clusters, num_l1_clusters);
+    const int num_live_blocks_after_warmup = math::constexpr_ceil_div(num_l1_warmup_clusters, num_l1_n_clusters);
+
+    // Conservative closed-form bound for the L2/L1 alternating tail. If L1 advances faster in
+    // M-block space (B1 < B2), live blocks can grow by about total_m_blocks * (B2 - B1) / B2.
+    // Add one global-wave margin to cover partial waves / pipeline lag.
+    const int frontier_growth = num_l2_n_clusters > num_l1_n_clusters ?
+        math::constexpr_ceil_div(
+            num_total_m_blocks * (num_l2_n_clusters - num_l1_n_clusters), num_l2_n_clusters) : 0;
+    const int wave_margin = math::constexpr_ceil_div(
+        num_clusters, math::constexpr_min(num_l1_n_clusters, num_l2_n_clusters));
+    return math::constexpr_min(num_total_m_blocks, num_live_blocks_after_warmup + frontier_growth + wave_margin);
+}
+
 // Per-token source metadata for combine write-back
 struct TokenSrcMetadata {
     uint32_t rank_idx;
@@ -51,8 +122,9 @@ struct Workspace {
     // Full-pool span used by non-ring token metadata
     uint32_t num_max_pool_tokens;
 
-    // For both grid barrier and NVLink barrier
-    static constexpr uint64_t kNumBarrierSignalBytes = 32;
+    // Keep grid/NVLink/schedule counters separated from expert counters.
+    // NVIDIA L2 cache lines are 128B, and these counters are hot atomics.
+    static constexpr uint64_t kNumBarrierSignalBytes = 128;
 
     CUTLASS_HOST_DEVICE
     Workspace(void* base,
@@ -96,6 +168,11 @@ struct Workspace {
         // L2 empty block count (ring)
         num_bytes += num_ring_blocks * sizeof(uint32_t);
 
+        // L2 output-complete block count (ring) — streaming-combine publish
+        // detector, kept separate from the l2_empty ring CREDIT so returning a
+        // ring slot never waits on NVLink combine-write completion
+        num_bytes += num_ring_blocks * sizeof(uint32_t);
+
         // Number of completed top-k contributions for each local token
         num_bytes += num_max_tokens_per_rank * sizeof(uint32_t);
 
@@ -117,9 +194,14 @@ struct Workspace {
 
     // Grid sync counters: `kNumBarrierSignalBytes` layout
     // [ 0..15]: 4 x `uint32_t` grid sync counters
-    // [16..20]: `uint32_t` NVLink barrier counter
+    // [16..19]: `uint32_t` NVLink barrier counter
     // [20..27]: 2 x `int` NVLink barrier signals (phase 0 and 1)
+    // [28..31]: `uint32_t` L1 schedule task counter
+    // [32..35]: `uint32_t` L2 schedule task counter
+    // [36..127]: padding to isolate hot expert counters from barrier/schedule counters
     static constexpr uint32_t kNumMaxGridSyncCounters = 4;
+    DG_STATIC_ASSERT((kNumMaxGridSyncCounters + 3 + 2) * sizeof(uint32_t) <= kNumBarrierSignalBytes,
+                     "Barrier/schedule counters exceed the isolated prefix");
 
     template <uint32_t kIndex = 0>
     CUTLASS_DEVICE
@@ -137,6 +219,17 @@ struct Workspace {
     int* get_nvl_barrier_signal_ptr(const uint32_t& phase) const {
         // NOTES: the signal is signed, as we may minus
         return math::advance_ptr<int>(base, (kNumMaxGridSyncCounters + 1) * sizeof(uint32_t) + phase * sizeof(int));
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_l1_task_count_ptr() const {
+        // After the grid sync counters, the NVLink counter and the 2 NVLink signals
+        return static_cast<uint32_t*>(base) + kNumMaxGridSyncCounters + 3;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_l2_task_count_ptr() const {
+        return static_cast<uint32_t*>(base) + kNumMaxGridSyncCounters + 4;
     }
 
     CUTLASS_DEVICE
@@ -190,8 +283,14 @@ struct Workspace {
     }
 
     CUTLASS_DEVICE
-    uint32_t* get_combine_recv_count_ptr(const uint32_t& token_idx = 0) const {
+    uint32_t* get_l2_out_count_ptr(const uint32_t& ring_block_idx = 0) const {
         const auto base = get_l2_empty_count_ptr(num_ring_blocks);
+        return reinterpret_cast<uint32_t*>(base) + ring_block_idx;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_combine_recv_count_ptr(const uint32_t& token_idx = 0) const {
+        const auto base = get_l2_out_count_ptr(num_ring_blocks);
         return reinterpret_cast<uint32_t*>(base) + token_idx;
     }
 
