@@ -25,6 +25,7 @@ class SymmBuffer:
                  num_max_tokens_per_rank: int, num_topk: int,
                  hidden: int, intermediate_hidden: int,
                  num_ring_tokens: int,
+                 num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu'):
         assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
@@ -35,18 +36,25 @@ class SymmBuffer:
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
         self.num_ring_tokens = num_ring_tokens
+        self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         if self.mma_type == 'fp8xfp8' and os.environ.get('DG_USE_FP4_ACTS', '0') != '0':
             raise AssertionError('DG_USE_FP4_ACTS is not supported with fp8xfp8 MegaMoE')
 
         # Allocate a symmetric buffer
-        num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
-            group.size(), num_experts,
-            num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden,
-            mma_type, activation,
-            num_ring_tokens
-        )
+        if num_shared_experts:
+            assert mma_type == 'fp8xfp8'
+            num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_fp8_shared_mega_moe(
+                group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+                hidden, intermediate_hidden, num_ring_tokens, num_shared_experts)
+        else:
+            num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
+                group.size(), num_experts,
+                num_max_tokens_per_rank, num_topk,
+                hidden, intermediate_hidden,
+                mma_type, activation,
+                num_ring_tokens
+            )
         allocator = torch if group.size() == 1 else symm_mem
         self.buffer = allocator.empty(num_bytes, dtype=torch.int8, device='cuda')
         self.handle = (
@@ -59,11 +67,19 @@ class SymmBuffer:
         torch.cuda.synchronize()
 
         # Create input buffer views (as torch tensors, not tvm-ffi tensors).
-        (self.x, self.x_sf,
-         self.topk_idx, self.topk_weights,
-         self.l1_acts, self.l1_acts_sf,
-         self.l2_acts, self.l2_acts_sf) = map(
-            torch.from_dlpack, slice_input_buffers(self.buffer))
+        views = tuple(map(torch.from_dlpack, slice_input_buffers(self.buffer)))
+        if num_shared_experts:
+            (self.x, self.x_sf, self.topk_idx, self.topk_weights,
+             self.shared_l1_acts, self.shared_l1_acts_sf,
+             self.shared_l2_acts, self.shared_l2_acts_sf,
+             self.l1_acts, self.l1_acts_sf,
+             self.l2_acts, self.l2_acts_sf) = views
+        else:
+            (self.x, self.x_sf, self.topk_idx, self.topk_weights,
+             self.l1_acts, self.l1_acts_sf,
+             self.l2_acts, self.l2_acts_sf) = views
+            self.shared_l1_acts = self.shared_l1_acts_sf = None
+            self.shared_l2_acts = self.shared_l2_acts_sf = None
 
         # TVM-FFI exports x/L1/L2 through DLPack as int8 byte views because
         # float8 is not portable across all supported DLPack consumers. Restore
@@ -78,6 +94,9 @@ class SymmBuffer:
         self.x = self.x.view(activation_dtype)
         self.l1_acts = self.l1_acts.view(activation_dtype)
         self.l2_acts = self.l2_acts.view(activation_dtype)
+        if num_shared_experts:
+            self.shared_l1_acts = self.shared_l1_acts.view(torch.float8_e4m3fn)
+            self.shared_l2_acts = self.shared_l2_acts.view(torch.float8_e4m3fn)
 
     def destroy(self):
         self.handle = None
@@ -93,7 +112,8 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  hidden: int, intermediate_hidden: int,
                                  use_fp8_dispatch: Union[bool, None] = None,
                                  mma_type: str = 'fp8xfp4',
-                                 activation: str = 'swiglu') -> SymmBuffer:
+                                 activation: str = 'swiglu',
+                                 num_shared_experts: int = 0) -> SymmBuffer:
     # Align token count
     num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
 
@@ -136,26 +156,59 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_ring_tokens,
+        num_shared_experts,
         mma_type=mma_type, activation=activation
+    )
+
+
+def get_block_m_for_fp8_shared_mega_moe(
+    num_ranks: int,
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_tokens: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_ring_tokens: int,
+) -> int:
+    return _C.get_block_m_for_fp8_shared_mega_moe(
+        num_ranks,
+        num_experts,
+        num_max_tokens_per_rank,
+        num_tokens,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_ring_tokens,
     )
 
 
 def _interleave_weights(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
     # [gate: 0..7, up: 0..7, gate: 8..15, up: 8..15, ...] instead of [gate | up]
+    assert t.dim() in (2, 3)
+    squeeze_group_dim = t.dim() == 2
+    if squeeze_group_dim:
+        t = t.unsqueeze(0)
     g, n, *rest = t.shape
     half = n // 2
     gate = t[:, :half].reshape(g, half // gran, gran, *rest)
     up = t[:, half:].reshape(g, half // gran, gran, *rest)
-    return torch.empty_like(t).copy_(torch.stack([gate, up], dim=2).reshape(g, n, *rest))
+    result = torch.empty_like(t).copy_(torch.stack([gate, up], dim=2).reshape(g, n, *rest))
+    return result.squeeze(0) if squeeze_group_dim else result
 
 
 def _transpose_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
+    assert sf.dtype == torch.int and sf.dim() in (2, 3)
+    squeeze_group_dim = sf.dim() == 2
+    if squeeze_group_dim:
+        sf = sf.unsqueeze(0)
     num_groups, mn, packed_sf_k = sf.shape
     assert sf.dtype == torch.int and mn % 128 == 0
     result = (sf.reshape(num_groups, -1, 4, 32, packed_sf_k)
                 .transpose(2, 3)
                 .reshape(num_groups, mn, packed_sf_k))
-    return torch.empty_like(sf).copy_(result)
+    result = torch.empty_like(sf).copy_(result)
+    return result.squeeze(0) if squeeze_group_dim else result
 
 
 def _assert_megamoe_contract(
@@ -275,6 +328,42 @@ def fp8_fp8_mega_moe(y: torch.Tensor,
         num_tokens
     )
 
+
+def fp8_fp8_shared_mega_moe(
+    y: torch.Tensor,
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    shared_l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    shared_l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    shared_gate_logits: torch.Tensor,
+    sym_buffer: SymmBuffer,
+    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+    recipe: Tuple[int, int, int] = (1, 1, 32),
+    activation: str = 'swiglu',
+    activation_clamp: Optional[float] = None,
+    fast_math: bool = True,
+    num_tokens: Optional[int] = None,
+):
+    num_tokens = _resolve_num_tokens(y, num_tokens)
+    assert sym_buffer.num_shared_experts == 1
+    assert shared_gate_logits.dtype == torch.bfloat16
+    assert shared_gate_logits.is_contiguous()
+    assert shared_gate_logits.dim() == 2
+    assert shared_gate_logits.shape[1] == 1
+    assert shared_gate_logits.shape[0] >= max(num_tokens, 1)
+    _C.fp8_fp8_shared_mega_moe(
+        y,
+        l1_weights[0], l1_weights[1], l2_weights[0], l2_weights[1],
+        shared_l1_weights[0], shared_l1_weights[1],
+        shared_l2_weights[0], shared_l2_weights[1],
+        shared_gate_logits,
+        cumulative_local_expert_recv_stats,
+        sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
+        sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
+        recipe, activation, activation_clamp, fast_math,
+        sym_buffer.num_ring_tokens, num_tokens,
+    )
+
 def bf16_mega_moe(y: torch.Tensor,
                   l1_weights: torch.Tensor,
                   l2_weights: torch.Tensor,
@@ -312,11 +401,13 @@ def mega_moe_pre_dispatch(x: torch.Tensor,
                           buf_topk_weights: torch.Tensor,
                           num_tokens: int,
                           group_size: int = 32,
-                          use_fp4_acts: bool = False) -> None:
+                          use_fp4_acts: bool = False,
+                          buf_shared_x_sf: Optional[torch.Tensor] = None,
+                          block_m: int = 0) -> None:
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
-        buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, use_fp4_acts,
+        buf_x, buf_x_sf, buf_shared_x_sf, buf_topk_idx, buf_topk_weights,
+        num_tokens, group_size, use_fp4_acts, block_m,
     )
 
 

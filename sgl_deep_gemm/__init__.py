@@ -270,6 +270,8 @@ from .mega import (
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
     fp8_fp8_mega_moe,
+    fp8_fp8_shared_mega_moe,
+    get_block_m_for_fp8_shared_mega_moe,
     bf16_mega_moe,
     mega_moe_pre_dispatch,
     mega_moe_pre_dispatch_sm90,
@@ -354,10 +356,12 @@ def get_symm_buffer_for_mega_moe(group,
                                  hidden: int, intermediate_hidden: int,
                                  use_fp8_dispatch: Union[bool, None] = None,
                                  mma_type: str = 'fp8xfp4',
-                                 activation: str = 'swiglu'):
+                                 activation: str = 'swiglu',
+                                 num_shared_experts: int = 0):
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        assert num_shared_experts == 0, 'Shared MegaMoE fusion requires SM100'
         assert mma_type.split('x')[0] == 'fp8'
         return get_symm_buffer_for_sm90_mega_moe(
             group, num_experts,
@@ -369,6 +373,7 @@ def get_symm_buffer_for_mega_moe(group,
         group, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
+        num_shared_experts=num_shared_experts,
         use_fp8_dispatch=use_fp8_dispatch,
         mma_type=mma_type,
         activation=activation

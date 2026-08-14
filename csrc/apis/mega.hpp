@@ -5,6 +5,7 @@
 // #include <pybind11/functional.h>
 
 #include <deep_gemm/common/types.cuh>
+#include <deep_gemm/shared_fusion/layout/mega_moe.cuh>
 
 #if DG_TENSORMAP_COMPATIBLE
 #include "../jit/compiler.hpp"
@@ -12,6 +13,7 @@
 #include "../jit/device_runtime.hpp"
 #include "../jit_kernels/impls/sm100_bf16_mega_moe.hpp"
 #include "../jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/sm100_fp8_fp8_shared_mega_moe.hpp"
 #include "../jit_kernels/impls/sm100_mega_moe_pre_dispatch.hpp"
 #include "../utils/math.hpp"
 #include "../utils/system.hpp"
@@ -20,6 +22,27 @@ namespace deep_gemm::mega {
 
 static int get_token_alignment_for_mega_moe() {
     return layout::kLCMCandidateBlockM;
+}
+
+static int get_block_m_for_fp8_shared_mega_moe(
+    const int& num_ranks, const int& num_experts,
+    const int& num_max_tokens_per_rank, const int& num_tokens,
+    const int& num_topk, const int& hidden,
+    const int& intermediate_hidden, const int& num_ring_tokens) {
+    DG_HOST_ASSERT(num_tokens >= 0 and num_tokens <= num_max_tokens_per_rank);
+    DG_HOST_ASSERT(num_experts % num_ranks == 0);
+    int num_sf_ring_tokens = 0;
+    for (const int block_m: layout::kCandidateBlockM) {
+        num_sf_ring_tokens = std::max(
+            num_sf_ring_tokens,
+            layout::get_num_sf_ring_tokens(num_ring_tokens, block_m));
+    }
+    const auto config = get_mega_moe_config(
+        num_ranks, num_experts, num_experts / num_ranks,
+        num_max_tokens_per_rank, num_tokens, num_topk,
+        hidden, intermediate_hidden, num_ring_tokens, num_sf_ring_tokens,
+        MmaKind::MXFP8FP4, false, false, true);
+    return config.block_m;
 }
 
 static std::pair<int, int> get_ring_limit_for_mega_moe(
@@ -199,6 +222,77 @@ get_symm_buffer_size_for_mega_moe(
     return {reinterpret_cast<int64_t>(combine_sf_buffer.get_end_ptr()), slice_input_buffers};
 }
 
+using SharedMegaMoEViews = std::tuple<
+    torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+    torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+    torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>;
+
+static std::tuple<int64_t, std::function<SharedMegaMoEViews(const torch::Tensor&)>>
+get_symm_buffer_size_for_fp8_shared_mega_moe(
+    const int& num_ranks, const int& num_experts,
+    const int& num_max_tokens_per_rank, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden,
+    const int& num_ring_tokens, const int& num_shared_experts) {
+    DG_HOST_ASSERT(num_shared_experts == 1);
+    DG_HOST_ASSERT(num_experts % num_ranks == 0);
+    DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % 128 == 0);
+
+    int num_sf_ring_tokens = 0;
+    for (int block_m: layout::kCandidateBlockM) {
+        num_sf_ring_tokens = std::max(
+            num_sf_ring_tokens,
+            layout::get_num_sf_ring_tokens(num_ring_tokens, block_m));
+    }
+    const auto buffer_layout = shared_fusion_layout::MegaMoEBuffer(
+        nullptr, hidden, intermediate_hidden, num_ranks, num_experts,
+        num_max_tokens_per_rank, num_topk, num_ring_tokens,
+        num_sf_ring_tokens, true, num_shared_experts);
+    const int num_shared_sf_tokens =
+        shared_fusion_layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank);
+
+    auto slice = [=](const torch::Tensor& raw) -> SharedMegaMoEViews {
+        const auto device = raw.device();
+        const auto fp8 = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
+        const auto i32 = torch::TensorOptions().dtype(torch::kInt).device(device);
+        const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
+        const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+        const auto ptr = [&](void* offset) {
+            return math::advance_ptr(raw.data_ptr(), reinterpret_cast<int64_t>(offset));
+        };
+        auto x = torch::from_blob(ptr(buffer_layout.input_token_buffer.base),
+                                  {num_max_tokens_per_rank, hidden}, fp8);
+        auto x_sf = torch::from_blob(ptr(buffer_layout.input_sf_buffer.base),
+                                     {num_max_tokens_per_rank, hidden / 128}, i32);
+        auto topk_idx = torch::from_blob(ptr(buffer_layout.input_topk_idx_buffer.base),
+                                         {num_max_tokens_per_rank, num_topk}, i64);
+        auto topk_weights = torch::from_blob(ptr(buffer_layout.input_topk_weights_buffer.base),
+                                             {num_max_tokens_per_rank, num_topk}, f32);
+        auto shared_l1 = x;
+        auto shared_l1_sf = torch::from_blob(ptr(buffer_layout.shared_l1_sf_buffer.base),
+                                             {num_shared_sf_tokens, hidden / 128},
+                                             {1, num_shared_sf_tokens}, i32);
+        auto shared_l2 = torch::from_blob(ptr(buffer_layout.shared_l2_token_buffer.base),
+                                          {num_max_tokens_per_rank, intermediate_hidden}, fp8);
+        auto shared_l2_sf = torch::from_blob(ptr(buffer_layout.shared_l2_sf_buffer.base),
+                                             {num_shared_sf_tokens, intermediate_hidden / 128},
+                                             {1, num_shared_sf_tokens}, i32);
+        auto l1 = torch::from_blob(ptr(buffer_layout.l1_token_buffer.base),
+                                   {num_ring_tokens, hidden}, fp8);
+        auto l1_sf = torch::from_blob(ptr(buffer_layout.l1_sf_buffer.base),
+                                      {num_sf_ring_tokens, hidden / 128},
+                                      {1, num_sf_ring_tokens}, i32);
+        auto l2 = torch::from_blob(ptr(buffer_layout.l2_token_buffer.base),
+                                   {num_ring_tokens, intermediate_hidden}, fp8);
+        auto l2_sf = torch::from_blob(ptr(buffer_layout.l2_sf_buffer.base),
+                                      {num_sf_ring_tokens, intermediate_hidden / 128},
+                                      {1, num_sf_ring_tokens}, i32);
+        return {x, x_sf, topk_idx, topk_weights,
+                shared_l1, shared_l1_sf, shared_l2, shared_l2_sf,
+                l1, l1_sf, l2, l2_sf};
+    };
+    return {buffer_layout.get_num_bytes(), slice};
+}
+
 static void fp8_fp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
@@ -317,6 +411,109 @@ static void fp8_fp4_mega_moe(
 
     // Zero the entire symmetric buffer for debug mode
     // NOTES: caller must re-copy inputs into the buffer before each kernel call
+    if (get_env<int>("DG_COMM_KERNEL_DEBUG"))
+        sym_buffer.zero_();
+}
+
+static void fp8_fp8_shared_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& shared_l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& shared_l2_weights_tuple,
+    const torch::Tensor& shared_gate_logits,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::tuple<int, int, int>& recipe,
+    const std::string& activation,
+    const std::optional<float>& activation_clamp_opt,
+    const bool& fast_math,
+    const int& num_ring_tokens,
+    const int& num_tokens) {
+    const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
+    const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
+    const auto [shared_l1_weights, shared_l1_weights_sf] = shared_l1_weights_tuple;
+    const auto [shared_l2_weights, shared_l2_weights_sf] = shared_l2_weights_tuple;
+    constexpr int num_shared_experts = 1;
+
+    DG_HOST_ASSERT(num_tokens >= 0 and num_tokens <= y.size(0));
+    const auto [rm, rn, rk] = recipe;
+    DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
+    DG_HOST_ASSERT(activation == "swiglu");
+    const auto activation_clamp =
+        activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(activation_clamp >= 0);
+    DG_HOST_ASSERT(y.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(shared_gate_logits.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(shared_gate_logits.is_contiguous());
+    DG_HOST_ASSERT(shared_gate_logits.dim() == 2);
+    DG_HOST_ASSERT(shared_gate_logits.size(0) >= std::max(num_tokens, 1));
+    DG_HOST_ASSERT(shared_gate_logits.size(1) == 1);
+
+    const auto arch_major = device_runtime->get_arch_major();
+    const auto [num_experts_per_rank, intermediate_hidden_2, hidden] =
+        check_grouped_ab_fp8_fp4(l1_weights, cute::UMMA::Major::K, arch_major);
+    const auto [num_experts_per_rank_, hidden_, intermediate_hidden] =
+        check_grouped_ab_fp8_fp4(l2_weights, cute::UMMA::Major::K, arch_major);
+    DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
+    DG_HOST_ASSERT(hidden == hidden_ and intermediate_hidden_2 == 2 * intermediate_hidden);
+    DG_HOST_ASSERT(l1_weights.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(l2_weights.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(shared_l2_weights.scalar_type() == torch::kFloat8_e4m3fn);
+    const auto [shared_intermediate_hidden_2, shared_hidden] =
+        get_shape<2>(shared_l1_weights);
+    const auto [shared_hidden_, shared_intermediate_hidden] =
+        get_shape<2>(shared_l2_weights);
+    DG_HOST_ASSERT(shared_hidden == hidden and shared_hidden_ == hidden);
+    DG_HOST_ASSERT(shared_intermediate_hidden_2 == 2 * shared_intermediate_hidden);
+    DG_HOST_ASSERT(shared_intermediate_hidden == intermediate_hidden);
+    DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
+    DG_HOST_ASSERT(shared_l1_weights.is_contiguous() and shared_l2_weights.is_contiguous());
+
+    constexpr int kGranMN = 1, kGranK = 32;
+    check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+                    num_experts_per_rank, true, false, torch::kInt);
+    check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                    num_experts_per_rank, true, false, torch::kInt);
+    check_sf_layout(shared_l1_weights_sf, intermediate_hidden * 2, hidden,
+                    kGranMN, kGranK, std::nullopt, true, false, torch::kInt);
+    check_sf_layout(shared_l2_weights_sf, hidden, intermediate_hidden,
+                    kGranMN, kGranK, std::nullopt, true, false, torch::kInt);
+
+    if (cumulative_local_expert_recv_stats.has_value()) {
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
+    }
+
+    const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    DG_HOST_ASSERT(num_experts == num_experts_per_rank * num_ranks);
+    const auto [num_required_bytes, slice] =
+        get_symm_buffer_size_for_fp8_shared_mega_moe(
+            num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+            hidden, intermediate_hidden, num_ring_tokens, num_shared_experts);
+    DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
+    const auto [x, x_sf, topk_idx, topk_weights,
+                shared_l1_acts, shared_l1_acts_sf,
+                shared_l2_acts, shared_l2_acts_sf,
+                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
+
+    DG_HOST_ASSERT(arch_major == 10);
+    sm100_fp8_fp8_shared_mega_moe(
+        y, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf,
+        shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
+        l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+        shared_l1_weights, shared_l2_weights,
+        shared_l1_weights_sf, shared_l2_weights_sf, shared_gate_logits,
+        cumulative_local_expert_recv_stats, sym_buffer_ptrs,
+        rank_idx, num_max_tokens_per_rank, num_experts_per_rank,
+        num_shared_experts, num_tokens, num_topk, hidden, intermediate_hidden,
+        activation_clamp, fast_math);
+
     if (get_env<int>("DG_COMM_KERNEL_DEBUG"))
         sym_buffer.zero_();
 }

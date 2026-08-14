@@ -28,6 +28,7 @@ public:
         const void* topk_weights;
         void*       buf_x;
         void*       buf_x_sf;
+        void*       buf_shared_x_sf;
         void*       buf_topk_idx;
         void*       buf_topk_weights;
         uint32_t    num_tokens;
@@ -35,6 +36,8 @@ public:
         uint32_t    hidden;
         uint32_t    num_groups;
         uint32_t    top_k;
+        uint32_t    block_m;
+        uint32_t    num_shared_sf_tokens;
 
         LaunchArgs launch_args;
     };
@@ -58,8 +61,10 @@ static void __instantiate_kernel() {{
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_CUDA_UNIFIED_CHECK(launch_kernel(kernel, config,
             args.x, args.topk_idx, args.topk_weights,
-            args.buf_x, args.buf_x_sf, args.buf_topk_idx, args.buf_topk_weights,
-            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k));
+            args.buf_x, args.buf_x_sf, args.buf_shared_x_sf,
+            args.buf_topk_idx, args.buf_topk_weights,
+            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k,
+            args.block_m, args.num_shared_sf_tokens));
     }
 };
 
@@ -83,11 +88,13 @@ static void mega_moe_pre_dispatch(
     const torch::Tensor& topk_weights,
     const torch::Tensor& buf_x,
     const torch::Tensor& buf_x_sf,
+    const std::optional<torch::Tensor>& buf_shared_x_sf,
     const torch::Tensor& buf_topk_idx,
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const bool& use_fp4_acts) {
+    const bool& use_fp4_acts,
+    const int& block_m) {
     DG_HOST_ASSERT(group_size == 32 || group_size == 64 || group_size == 128);
     DG_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(x.is_contiguous());
@@ -101,6 +108,13 @@ static void mega_moe_pre_dispatch(
     DG_HOST_ASSERT(buf_topk_weights.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(buf_x_sf.scalar_type() == torch::kInt);
     DG_HOST_ASSERT(buf_x_sf.is_contiguous());
+    if (buf_shared_x_sf.has_value()) {
+        DG_HOST_ASSERT(not use_fp4_acts);
+        DG_HOST_ASSERT(block_m > 0);
+        DG_HOST_ASSERT(buf_shared_x_sf->scalar_type() == torch::kInt);
+        DG_HOST_ASSERT(buf_shared_x_sf->dim() == 2);
+        DG_HOST_ASSERT(buf_shared_x_sf->stride(0) == 1);
+    }
 
     const auto m = static_cast<int>(x.size(0));
     const auto hidden = static_cast<int>(x.size(1));
@@ -156,6 +170,7 @@ static void mega_moe_pre_dispatch(
         .topk_weights = topk_weights.const_data_ptr(),
         .buf_x = buf_x.data_ptr(),
         .buf_x_sf = buf_x_sf.data_ptr(),
+        .buf_shared_x_sf = buf_shared_x_sf.has_value() ? buf_shared_x_sf->data_ptr() : nullptr,
         .buf_topk_idx = buf_topk_idx.data_ptr(),
         .buf_topk_weights = buf_topk_weights.data_ptr(),
         .num_tokens = static_cast<uint32_t>(num_tokens),
@@ -163,6 +178,8 @@ static void mega_moe_pre_dispatch(
         .hidden = static_cast<uint32_t>(hidden),
         .num_groups = static_cast<uint32_t>(num_groups),
         .top_k = static_cast<uint32_t>(top_k),
+        .block_m = static_cast<uint32_t>(block_m),
+        .num_shared_sf_tokens = static_cast<uint32_t>(buf_shared_x_sf.has_value() ? buf_shared_x_sf->size(0) : 0),
         .launch_args = LaunchArgs(num_total_blocks, num_threads, /*smem_size=*/0,
                                   /*cluster_dim=*/1, /*enable_pdl=*/use_pdl)
     };

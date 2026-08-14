@@ -63,13 +63,16 @@ __global__ void mega_moe_pre_dispatch_kernel(
     const float*         __restrict__ topk_weights,
     void*                __restrict__ buf_x,
     int32_t*             __restrict__ buf_x_sf,
+    int32_t*             __restrict__ buf_shared_x_sf,
     int64_t*             __restrict__ buf_topk_idx,
     float*               __restrict__ buf_topk_weights,
     const uint32_t num_tokens,
     const uint32_t padded_max,
     const uint32_t hidden,
     const uint32_t num_groups,
-    const uint32_t top_k) {
+    const uint32_t top_k,
+    const uint32_t block_m,
+    const uint32_t num_shared_sf_tokens) {
     static_assert(kGroupSize == 32 || kGroupSize == 64 || kGroupSize == 128,
                   "kGroupSize must be 32, 64, or 128");
     constexpr uint32_t kVecElems = 8;  // 16-byte BF16 load per thread
@@ -162,6 +165,20 @@ __global__ void mega_moe_pre_dispatch_kernel(
             const uint32_t byte_off = token_id * num_groups + group_id;
             reinterpret_cast<uint8_t*>(buf_x_sf)[byte_off] =
                 static_cast<uint8_t>(ue8m0_exp);
+            if (buf_shared_x_sf != nullptr) {
+                const uint32_t block_idx = token_id / block_m;
+                const uint32_t m_idx = token_id % block_m;
+                const uint32_t aligned_block_m = math::align(block_m, 128u);
+                const uint32_t transposed_m_idx =
+                    (m_idx / 128u) * 128u + (m_idx % 32u) * 4u + (m_idx % 128u) / 32u;
+                const uint32_t sf_token_idx = block_idx * aligned_block_m + transposed_m_idx;
+                const uint32_t packed_group_idx = group_id / 4u;
+                const uint32_t byte_idx = group_id % 4u;
+                const uint64_t shared_byte_off =
+                    (static_cast<uint64_t>(packed_group_idx) * num_shared_sf_tokens + sf_token_idx) * 4u + byte_idx;
+                reinterpret_cast<uint8_t*>(buf_shared_x_sf)[shared_byte_off] =
+                    static_cast<uint8_t>(ue8m0_exp);
+            }
         }
 
         // Copy this token's topk row. top_k is small (≤ num_threads enforced
