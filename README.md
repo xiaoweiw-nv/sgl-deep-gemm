@@ -140,6 +140,9 @@ deep_gemm.fp8_fp8_mega_moe(y, transformed_l1, transformed_l2, buffer)
 
 For the full example with multi-process setup and benchmarking, please refer to `tests/test_mega_moe.py`.
 
+For the mixed-precision W4A8 routed-expert path with a dense BF16 shared
+expert, see [W4A8 with a BF16 shared expert](docs/w4a8-bf16-shared-mega-moe.md).
+
 The MXFP8 path selects automatic configurations for validated deployment
 shapes. Other shapes retain the generic heuristics. Set
 `DG_MEGA_AUTO_TUNE=0` to disable automatic selection.
