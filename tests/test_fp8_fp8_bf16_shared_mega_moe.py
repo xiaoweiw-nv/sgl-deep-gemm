@@ -13,6 +13,9 @@ routing, and already-sigmoided BF16 shared scales for both arms:
   MegaMoE on an alternate stream while the shared expert runs on the current
   stream, followed by an explicit join and final BF16 add. This mirrors the
   production SGLang unfused-shared scheduling shape.
+* ``native_routed_only``: the DeepGEMM native routed MegaMoE path by itself.
+  This is a diagnostic lower bound only because it excludes shared-expert,
+  external-gate, and final-combine work.
 * ``fused``: the matching mixed routed/BF16-shared MegaMoE API consuming the
   same routed tensors, BF16 shared tensors, and BF16 ``shared_scale``.
 
@@ -159,6 +162,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--routed-weight-type", choices=("fp4", "fp8"), default="fp4"
     )
+    parser.add_argument(
+        "--timed-baseline",
+        choices=("serial", "overlap", "native", "all"),
+        default="all",
+        help=(
+            "Arm to time against fused. serial and overlap are equal-work "
+            "separate shared-expert baselines; native is routed-only "
+            "diagnostic; all preserves the full diagnostic sweep."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -295,6 +308,7 @@ def main() -> None:
     fused_stats = initial_stats.clone()
     separate_y = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device="cuda")
     overlap_y = torch.empty_like(separate_y)
+    native_y = torch.empty_like(separate_y)
     fused_y = torch.empty_like(separate_y)
     shared_l1_out = torch.empty(
         (max_tokens, intermediate * 2), dtype=torch.bfloat16, device="cuda"
@@ -318,6 +332,7 @@ def main() -> None:
         "batches": batches,
         "warmups": args.warmups,
         "samples": args.samples,
+        "timed_baseline": args.timed_baseline,
         "routing": (
             "deterministic EP64-balanced; every token reaches 10 distinct ranks; "
             "BS=1 covers all 512 experts globally"
@@ -331,6 +346,11 @@ def main() -> None:
         "separate_overlap": (
             f"{mma_type} routed MegaMoE on an alternate stream overlapped with BF16 "
             "shared L1/SwiGLU/L2/scale on the current stream, then join + BF16 add"
+        ),
+        "native_routed_only": (
+            f"deep_gemm.fp8_{args.routed_weight_type}_mega_moe with no BF16 shared "
+            "expert, no shared gate scale, and no routed+shared final add; "
+            "reported only as diagnostic lower bound, not an equal-work speedup"
         ),
         "fused": f"deep_gemm.{fused_op_name}",
         "timing": (
@@ -428,6 +448,18 @@ def main() -> None:
             current_stream.wait_event(routed_done)
             overlap_y[:bs].add_(shared_scaled_y[:bs])
 
+        def run_native_routed_only() -> None:
+            separate_op(
+                native_y[:bs],
+                routed_l1,
+                routed_l2,
+                routed_buffer,
+                cumulative_local_expert_recv_stats=overlap_stats,
+                activation_clamp=args.activation_clamp,
+                fast_math=True,
+                num_tokens=bs,
+            )
+
         def run_fused() -> None:
             fused_op(
                 fused_y[:bs],
@@ -520,10 +552,18 @@ def main() -> None:
                 "shared_scale=None must match an explicit BF16 unit scale"
             )
 
+        separate_arms = {
+            "serial": ("separate_serial", prepare_separate, run_separate),
+            "overlap": ("separate_overlap", prepare_overlap, run_separate_overlap),
+            "native": ("native_routed_only", prepare_overlap, run_native_routed_only),
+        }
         arms = (
-            ("separate_serial", prepare_separate, run_separate),
-            ("separate_overlap", prepare_overlap, run_separate_overlap),
-            ("fused", prepare_fused, run_fused),
+            tuple(separate_arms.values()) + (("fused", prepare_fused, run_fused),)
+            if args.timed_baseline == "all"
+            else (
+                separate_arms[args.timed_baseline],
+                ("fused", prepare_fused, run_fused),
+            )
         )
         for _, prepare, run in arms:
             for _ in range(args.warmups):
@@ -556,14 +596,6 @@ def main() -> None:
                 append_summary(args.output, arm, bs, summaries[arm])
 
         if rank == 0:
-            speedup_vs_serial = (
-                summaries["separate_serial"]["median_us"]
-                / summaries["fused"]["median_us"]
-            )
-            speedup_vs_overlap = (
-                summaries["separate_overlap"]["median_us"]
-                / summaries["fused"]["median_us"]
-            )
             row = {
                 "bs": bs,
                 "abs_error": float(abs_error.item()),
@@ -571,14 +603,23 @@ def main() -> None:
                 "overlap_normalized_error": float(overlap_normalized_error.item()),
                 "calc_diff": diff,
                 "normalized_error": float(normalized_error.item()),
-                "separate_serial_us": summaries["separate_serial"]["median_us"],
-                "separate_overlap_us": summaries["separate_overlap"]["median_us"],
                 "fused_us": summaries["fused"]["median_us"],
-                "speedup_vs_serial": speedup_vs_serial,
-                "speedup_vs_overlap": speedup_vs_overlap,
-                "gain_pct_vs_serial": 100.0 * (1.0 - 1.0 / speedup_vs_serial),
-                "gain_pct_vs_overlap": 100.0 * (1.0 - 1.0 / speedup_vs_overlap),
             }
+            for baseline in ("serial", "overlap"):
+                arm = f"separate_{baseline}"
+                if arm not in summaries:
+                    continue
+                baseline_us = summaries[arm]["median_us"]
+                speedup = baseline_us / summaries["fused"]["median_us"]
+                row[f"{arm}_us"] = baseline_us
+                row[f"speedup_vs_{baseline}"] = speedup
+                row[f"gain_pct_vs_{baseline}"] = 100.0 * (1.0 - 1.0 / speedup)
+            if "native_routed_only" in summaries:
+                row["native_routed_only_us"] = summaries["native_routed_only"]["median_us"]
+                row["fused_over_native_routed_only"] = (
+                    summaries["fused"]["median_us"]
+                    / summaries["native_routed_only"]["median_us"]
+                )
             print("BF16_SHARED_MEGA_MOE_RESULT " + json.dumps(row, sort_keys=True), flush=True)
             method["results"].append(row)
             if args.output:
