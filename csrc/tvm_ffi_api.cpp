@@ -856,6 +856,51 @@ void dg_fp8_fp8_shared_mega_moe(
 }
 
 
+void dg_fp8_fp8_bf16_shared_mega_moe(
+    TensorView y,
+    TensorView l1_weights, TensorView l1_weights_sf,
+    TensorView l2_weights, TensorView l2_weights_sf,
+    TensorView shared_l1_acts, TensorView shared_l2_acts,
+    TensorView shared_l1_weights, TensorView shared_l2_weights,
+    Optional<TensorView> shared_scale,
+    Optional<TensorView> cumulative_local_expert_recv_stats,
+    TensorView sym_buffer, Array<int64_t> sym_buffer_ptrs,
+    int64_t rank_idx, int64_t num_max_tokens_per_rank,
+    int64_t num_experts, int64_t num_topk,
+    Tuple<int64_t, int64_t, int64_t> recipe,
+    std::string activation, Optional<double> activation_clamp_opt,
+    bool fast_math, int64_t num_ring_tokens, int64_t num_tokens) {
+    auto scale = shared_scale.has_value()
+        ? std::optional<torch::Tensor>(convert_to_torch_tensor(shared_scale.value()))
+        : std::nullopt;
+    auto stats = cumulative_local_expert_recv_stats.has_value()
+        ? std::optional<torch::Tensor>(convert_to_torch_tensor(cumulative_local_expert_recv_stats.value()))
+        : std::nullopt;
+    auto clamp = activation_clamp_opt.has_value()
+        ? std::optional<float>(static_cast<float>(activation_clamp_opt.value()))
+        : std::nullopt;
+    std::vector<int64_t> ptrs;
+    ptrs.reserve(sym_buffer_ptrs.size());
+    for (auto it = sym_buffer_ptrs.begin(); it != sym_buffer_ptrs.end(); ++it)
+        ptrs.push_back(*it);
+    auto [ra, rb, rc] = recipe;
+    mega::fp8_fp8_bf16_shared_mega_moe(
+        convert_to_torch_tensor(y),
+        std::make_pair(convert_to_torch_tensor(l1_weights), convert_to_torch_tensor(l1_weights_sf)),
+        std::make_pair(convert_to_torch_tensor(l2_weights), convert_to_torch_tensor(l2_weights_sf)),
+        convert_to_torch_tensor(shared_l1_acts),
+        convert_to_torch_tensor(shared_l2_acts),
+        convert_to_torch_tensor(shared_l1_weights),
+        convert_to_torch_tensor(shared_l2_weights),
+        scale, stats, convert_to_torch_tensor(sym_buffer), ptrs,
+        static_cast<int>(rank_idx), static_cast<int>(num_max_tokens_per_rank),
+        static_cast<int>(num_experts), static_cast<int>(num_topk),
+        std::make_tuple(static_cast<int>(ra), static_cast<int>(rb), static_cast<int>(rc)),
+        activation, clamp, fast_math, static_cast<int>(num_ring_tokens),
+        static_cast<int>(num_tokens));
+}
+
+
 void dg_fp8_mega_moe(TensorView y, TensorView l1_weights, TensorView l1_weights_sf, TensorView l2_weights, TensorView l2_weights_sf,
                     Optional<TensorView> cumulative_local_expert_recv_stats, TensorView sym_buffer, Array<int64_t> sym_buffer_ptrs,
                     int64_t rank_idx, int64_t num_max_tokens_per_rank, int64_t num_experts, int64_t num_topk,
@@ -934,6 +979,8 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(get_symm_buffer_size_for_sm90_mega_moe, dg_get_sym
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_fp4_mega_moe, dg_fp8_fp4_mega_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_fp8_mega_moe, dg_fp8_fp4_mega_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_fp8_shared_mega_moe, dg_fp8_fp8_shared_mega_moe);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_fp8_bf16_shared_mega_moe, dg_fp8_fp8_bf16_shared_mega_moe);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_fp4_bf16_shared_mega_moe, dg_fp8_fp8_bf16_shared_mega_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(bf16_mega_moe, dg_bf16_mega_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_mega_moe, dg_fp8_mega_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mega_moe_pre_dispatch, dg_mega_moe_pre_dispatch);

@@ -43,7 +43,12 @@ class SymmBuffer:
 
         # Allocate a symmetric buffer
         if num_shared_experts:
-            assert mma_type == 'fp8xfp8'
+            assert mma_type in ('fp8xfp8', 'fp8xfp4')
+            assert os.environ.get('DG_USE_FP4_ACTS', '0') == '0', (
+                'BF16-shared MegaMoE requires MXFP8 routed activations')
+            # W4 and W8 routed weights are external to the symmetric buffer.
+            # TMA expands packed W4 into the same one-byte K=128 smem stages,
+            # so both formats intentionally share this activation/SF layout.
             num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_fp8_shared_mega_moe(
                 group.size(), num_experts, num_max_tokens_per_rank, num_topk,
                 hidden, intermediate_hidden, num_ring_tokens, num_shared_experts)
@@ -98,7 +103,18 @@ class SymmBuffer:
             self.shared_l1_acts = self.shared_l1_acts.view(torch.float8_e4m3fn)
             self.shared_l2_acts = self.shared_l2_acts.view(torch.float8_e4m3fn)
 
+    def get_bf16_shared_l2_acts(self) -> torch.Tensor:
+        """Return the source-local BF16 shared-expert intermediate scratch."""
+        assert self.num_shared_experts == 1
+        scratch = getattr(self, '_bf16_shared_l2_acts', None)
+        expected_shape = (self.num_max_tokens_per_rank, self.intermediate_hidden)
+        if scratch is None or scratch.shape != expected_shape:
+            scratch = torch.empty(expected_shape, dtype=torch.bfloat16, device=self.buffer.device)
+            self._bf16_shared_l2_acts = scratch
+        return scratch
+
     def destroy(self):
+        self._bf16_shared_l2_acts = None
         self.handle = None
         self.buffer = None
         self.group = None
@@ -226,10 +242,10 @@ def _assert_megamoe_contract(
         assert l2_weights.dtype == torch.float8_e4m3fn, (
             f'{op_name} requires FP8 l2 weights, got {l2_weights.dtype}')
     else:
-        assert l1_weights.dtype != torch.float8_e4m3fn, (
-            f'{op_name} requires FP4-packed l1 weights, got FP8')
-        assert l2_weights.dtype != torch.float8_e4m3fn, (
-            f'{op_name} requires FP4-packed l2 weights, got FP8')
+        assert l1_weights.dtype == torch.int8, (
+            f'{op_name} requires int8-packed FP4 l1 weights, got {l1_weights.dtype}')
+        assert l2_weights.dtype == torch.int8, (
+            f'{op_name} requires int8-packed FP4 l2 weights, got {l2_weights.dtype}')
 
 
 def _resolve_num_tokens(y: torch.Tensor, num_tokens: Optional[int]) -> int:
@@ -363,6 +379,114 @@ def fp8_fp8_shared_mega_moe(
         recipe, activation, activation_clamp, fast_math,
         sym_buffer.num_ring_tokens, num_tokens,
     )
+
+
+def _fp8_bf16_shared_mega_moe(
+    op_name: str,
+    expected_mma_type: str,
+    y: torch.Tensor,
+    routed_l1: Tuple[torch.Tensor, torch.Tensor],
+    routed_l2: Tuple[torch.Tensor, torch.Tensor],
+    shared_l1_acts_bf16: torch.Tensor,
+    shared_l1_weights_bf16: torch.Tensor,
+    shared_l2_weights_bf16: torch.Tensor,
+    shared_scale_bf16_or_none: Optional[torch.Tensor],
+    symm_buffer: SymmBuffer,
+    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+    recipe: Tuple[int, int, int] = (1, 1, 32),
+    activation: str = 'swiglu',
+    activation_clamp: Optional[float] = None,
+    fast_math: bool = True,
+    num_tokens: Optional[int] = None,
+):
+    num_tokens = _resolve_num_tokens(y, num_tokens)
+    _assert_megamoe_contract(
+        op_name, expected_mma_type, routed_l1[0], routed_l2[0], symm_buffer)
+    assert symm_buffer.num_shared_experts == 1
+    assert shared_l1_acts_bf16.dtype == torch.bfloat16
+    assert shared_l1_acts_bf16.is_contiguous()
+    assert shared_l1_acts_bf16.dim() == 2
+    assert shared_l1_acts_bf16.shape[0] >= max(num_tokens, 1)
+    assert shared_l1_acts_bf16.shape[1] == symm_buffer.hidden
+    assert shared_l1_weights_bf16.dtype == torch.bfloat16
+    assert shared_l1_weights_bf16.is_contiguous()
+    assert shared_l1_weights_bf16.shape == (
+        2 * symm_buffer.intermediate_hidden, symm_buffer.hidden)
+    assert shared_l2_weights_bf16.dtype == torch.bfloat16
+    assert shared_l2_weights_bf16.is_contiguous()
+    assert shared_l2_weights_bf16.shape == (
+        symm_buffer.hidden, symm_buffer.intermediate_hidden)
+    if shared_scale_bf16_or_none is not None:
+        assert shared_scale_bf16_or_none.dtype == torch.bfloat16
+        assert shared_scale_bf16_or_none.is_contiguous()
+        assert shared_scale_bf16_or_none.dim() == 2
+        assert shared_scale_bf16_or_none.shape[0] >= max(num_tokens, 1)
+        assert shared_scale_bf16_or_none.shape[1] == 1
+
+    getattr(_C, op_name)(
+        y,
+        routed_l1[0], routed_l1[1], routed_l2[0], routed_l2[1],
+        shared_l1_acts_bf16, symm_buffer.get_bf16_shared_l2_acts(),
+        shared_l1_weights_bf16, shared_l2_weights_bf16,
+        shared_scale_bf16_or_none,
+        cumulative_local_expert_recv_stats,
+        symm_buffer.buffer, symm_buffer.handle.buffer_ptrs, symm_buffer.group.rank(),
+        symm_buffer.num_max_tokens_per_rank, symm_buffer.num_experts, symm_buffer.num_topk,
+        recipe, activation, activation_clamp, fast_math,
+        symm_buffer.num_ring_tokens, num_tokens,
+    )
+
+
+def fp8_fp8_bf16_shared_mega_moe(
+    y: torch.Tensor,
+    routed_l1: Tuple[torch.Tensor, torch.Tensor],
+    routed_l2: Tuple[torch.Tensor, torch.Tensor],
+    shared_l1_acts_bf16: torch.Tensor,
+    shared_l1_weights_bf16: torch.Tensor,
+    shared_l2_weights_bf16: torch.Tensor,
+    shared_scale_bf16_or_none: Optional[torch.Tensor],
+    symm_buffer: SymmBuffer,
+    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+    recipe: Tuple[int, int, int] = (1, 1, 32),
+    activation: str = 'swiglu',
+    activation_clamp: Optional[float] = None,
+    fast_math: bool = True,
+    num_tokens: Optional[int] = None,
+):
+    """Run W8A8 routed experts with a source-local dense BF16 shared expert."""
+    return _fp8_bf16_shared_mega_moe(
+        'fp8_fp8_bf16_shared_mega_moe', 'fp8xfp8', y, routed_l1, routed_l2,
+        shared_l1_acts_bf16, shared_l1_weights_bf16, shared_l2_weights_bf16,
+        shared_scale_bf16_or_none, symm_buffer, cumulative_local_expert_recv_stats,
+        recipe, activation, activation_clamp, fast_math, num_tokens)
+
+
+def fp8_fp4_bf16_shared_mega_moe(
+    y: torch.Tensor,
+    routed_l1: Tuple[torch.Tensor, torch.Tensor],
+    routed_l2: Tuple[torch.Tensor, torch.Tensor],
+    shared_l1_acts_bf16: torch.Tensor,
+    shared_l1_weights_bf16: torch.Tensor,
+    shared_l2_weights_bf16: torch.Tensor,
+    shared_scale_bf16_or_none: Optional[torch.Tensor],
+    symm_buffer: SymmBuffer,
+    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+    recipe: Tuple[int, int, int] = (1, 1, 32),
+    activation: str = 'swiglu',
+    activation_clamp: Optional[float] = None,
+    fast_math: bool = True,
+    num_tokens: Optional[int] = None,
+):
+    """Run W4A8 routed experts with a source-local dense BF16 shared expert.
+
+    ``shared_scale_bf16_or_none`` contains external, already-sigmoided BF16
+    scales. Passing ``None`` applies scale 1 for models without a shared gate.
+    """
+    return _fp8_bf16_shared_mega_moe(
+        'fp8_fp4_bf16_shared_mega_moe', 'fp8xfp4', y, routed_l1, routed_l2,
+        shared_l1_acts_bf16, shared_l1_weights_bf16, shared_l2_weights_bf16,
+        shared_scale_bf16_or_none, symm_buffer, cumulative_local_expert_recv_stats,
+        recipe, activation, activation_clamp, fast_math, num_tokens)
 
 def bf16_mega_moe(y: torch.Tensor,
                   l1_weights: torch.Tensor,
